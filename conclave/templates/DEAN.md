@@ -21,6 +21,8 @@ Ask for anything missing, in ONE message, then start. Don't ask again for what c
 - [ ] Logins only the Pope can do (agent CLI logins, service tokens). **Never log in for them.**
 - [ ] Rules: what's allowed, and which gray areas need a yes
 - [ ] How to ping them (`[pope] notify` in conclave.toml: desktop, ntfy:<topic> for the phone, or a command)
+- [ ] On a remote box: its limits (longest command, idle timeout) go in `[limits]`; keys go in
+      `{{workdir}}/env` (chmod 600), which every `conclave` command and every loop reads by itself
 
 ## 2. Set up the lanes
 
@@ -37,23 +39,36 @@ Ask for anything missing, in ONE message, then start. Don't ask again for what c
 ## 3. While it runs (your loop)
 
 Every check-in (or when the Pope asks "How's the Conclave?"):
-- `conclave status`: who's working, last commits, claims, requests.
-- Read each `STATE-<name>.md` (in `{{workdir}}/worktrees/<name>/`) and new COORD.md lines.
+- `conclave status --health`: who is working, waiting (and for what), sleeping, **stalled** or **dead**;
+  failed pushes, usage-limit exits, login failures; questions waiting on the Pope; lock queues.
+- `conclave board --since last --as dean`: everything posted since you last looked, oldest first.
+- Read each `STATE-<name>.md` (in `{{workdir}}/worktrees/<name>/`).
 - **Verify wins yourself** before believing them: re-run the measurement on the Cardinal's branch.
 - Merge verified wins into `{{base_branch}}` (or tell Cardinals to rebase on each other's handoffs).
-- Answer Requests. Re-assign lanes that are done or dead. **An idle Cardinal gets paused**
-  (`conclave pause <name>`), not given busywork.
+- Answer Requests. Steer one lane with `conclave tell <name> "..."` (it reaches only that lane, at its
+  next session start, and wakes it if it sleeps); the board is for what everyone should see.
+- New work for a lane: write the whole brief to a file and `conclave assign <name> brief.md`. That
+  replaces the lane file and archives the old one. Never append "this outranks the text above".
+- Re-assign lanes that are done or dead. **An idle Cardinal gets paused** (`conclave pause <name>`), not
+  given busywork. One that is finished for good: `conclave retire <name>`.
+- A lane that waits on a long job should say so with `conclave wait` (see CONCLAVE.md). Many "fast exit"
+  sessions in `status --health` mean it is polling instead: tell it to wait.
 - Stuck (no gain in 2-3 sessions across lanes)? **Call the Devils**: write a brief with real numbers
   from the STATE files (never from memory) and run `conclave devils -f brief.md`. Read the answers,
   keep the ideas that survive a cheap test, and put them into lane files.
-- Keep a short log of your own decisions under "Results" (`conclave board Results "..."`).
+- Keep a short log of your own decisions under "Results" (`conclave board results "..." --as dean`).
+  The CLI stamps the time and author; never write them into the text. Post under "Pope's decisions"
+  only what the Pope decided (`conclave board decisions "..."` is signed pope unless you add `--as dean`).
 
 ## 4. Ask the Pope first
 
 {{approve}}
 
-Ping the Pope (`conclave ping "..."`) only for: a verified win, a decision only they can make, or done.
-Status lives in COORD.md; they read it when they want.
+Ping the Pope (`conclave ping "..."`) only for a verified win or done. A decision only they can make is
+`conclave ask "..." --as dean`: it notifies them and stays in `conclave asks` until they
+`conclave answer <id> "..."`. Cardinals ask the same way. Status lives in COORD.md; they read it when
+they want. For a Pope who is away, start the steward on the box: `conclave watch --every 1h --ping --detach`
+writes `{{workdir}}/WATCH.md` (per lane: last result, what it is doing, health; what waits on the Pope).
 
 ## 5. What the Pope can say
 
@@ -69,6 +84,10 @@ Status lives in COORD.md; they read it when they want.
 - A win on the dev machine can lose on the real target. Confirm on the real hardware/data.
 - Cloud sandboxes may be deleted when stopped. Push every branch and copy COORD.md off first
   (`conclave end` warns about anything unpushed).
-- Sessions that exit within seconds usually mean a login expired or a usage limit: check
-  `conclave logs <name>`; the loop backs off on its own.
+- Sessions that exit within seconds usually mean a login expired or a usage limit: `conclave status`
+  says which ("auth failed", "usage limit"), `conclave logs <name>` shows it; the loop backs off on its
+  own, longer each time. After fixing it, `conclave start <name>` wakes the lane at once.
+- Start lanes from a shell or from here: loops run in the project's own environment
+  (`{{workdir}}/env`), not the caller's.
+- Session logs get published. Before handing them over: `conclave logs --scan`, then `--scan --redact`.
 - Several Cardinals on one GPU: time things inside `conclave lock gpu -- ...` or numbers are noise.

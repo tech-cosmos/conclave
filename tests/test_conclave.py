@@ -171,5 +171,258 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(len(board_section(cfg, "Results")), 2)
 
 
+GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+CLEAR = ("CONCLAVE_NAME", "CONCLAVE_SESSION", "CONCLAVE_ROLE", "CONCLAVE_AS", "CONCLAVE_ROOT", "CONCLAVE_LOCK_DIR")
+
+
+def cli(root: Path, *args: str, lane: str | None = None, stdin: str | None = None, **extra: str):
+    """Runs `conclave <args>` in root; lane="x" makes the call come from inside x's session."""
+    env = {k: v for k, v in os.environ.items() if k not in CLEAR}
+    env.update(GIT_ENV, CONCLAVE_LOCAL="1", NO_COLOR="1", PYTHONPATH=str(Path(__file__).resolve().parents[1]), **extra)
+    if lane:
+        env.update(CONCLAVE_NAME=lane, CONCLAVE_SESSION="1")
+    return subprocess.run([sys.executable, "-m", "conclave", *args], cwd=root, env=env, capture_output=True,
+                          text=True, timeout=60, input=stdin)
+
+
+class FeedbackTests(unittest.TestCase):
+    """One test per behaviour asked for in the v0.1.1 field feedback."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.root = make_repo(self.tmp, BASE + '\n[board]\nkeep = 20\nmax_line = 80\n[pope]\nnotify = "none"\n')
+        self.cfg = config.load(self.root)
+        scaffold(self.cfg)
+
+    def test_board_author_is_never_borrowed_from_the_environment(self):
+        # a sourced env file that names the Dean must not sign the Pope's posts
+        r = cli(self.root, "board", "decisions", "ship the 4-bit run", CONCLAVE_NAME="alpha")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn(" pope: ship the 4-bit run", board_section(self.cfg, "Pope's decisions")[-1])
+        cli(self.root, "board", "res", "merged alpha")
+        self.assertIn(" dean: merged alpha", board_section(self.cfg, "Results")[-1])
+        cli(self.root, "board", "Results", "p95 41 ms", lane="alpha")
+        self.assertIn(" alpha: p95 41 ms", board_section(self.cfg, "Results")[-1])
+        r = cli(self.root, "board", "results", "forged", "--as", "alpha")  # not alpha's session
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(cli(self.root, "board", "nosuch", "x").returncode, 2)
+
+    def test_board_since_last_shows_each_line_once_in_time_order(self):
+        cli(self.root, "board", "results", "one", lane="alpha")
+        cli(self.root, "board", "requests", "two", lane="beta")
+        first = cli(self.root, "board", "--since", "last", lane="gamma").stdout
+        self.assertLess(first.index("one"), first.index("two"))
+        self.assertIn("[Requests] beta: two", first)
+        cli(self.root, "board", "handoffs", "three", lane="alpha")  # same minute as the lines above
+        second = cli(self.root, "board", "--since", "last", lane="gamma").stdout
+        self.assertIn("three", second)
+        self.assertNotIn("one", second)
+        only = json.loads(cli(self.root, "board", "--since", "1h", "--from", "beta", "--json").stdout)
+        self.assertEqual([(e["section"], e["from"], e["text"]) for e in only], [("Requests", "beta", "two")])
+
+    def test_board_rotates_old_lines_and_caps_long_ones(self):
+        from conclave.workspace import board_entries, board_post
+        for i in range(40):
+            board_post(self.cfg, "Results", "alpha", f"run {i}")
+            board_post(self.cfg, "Pope's decisions", "pope", f"decision {i}")
+        live = board_section(self.cfg, "Results")
+        self.assertLessEqual(len(live), 30)
+        self.assertIn("run 39", live[-1])
+        self.assertEqual(len(board_section(self.cfg, "Pope's decisions")), 41)  # decisions are never rotated
+        texts = [e["text"] for e in board_entries(self.cfg, archive=True) if e["section"] == "Results"]
+        self.assertEqual(texts, [f"run {i}" for i in range(40)])  # nothing lost, still in order
+        line = board_post(self.cfg, "Results", "alpha", "x" * 500)
+        self.assertLess(len(line), 400)
+        full = Path(line.split("full text: ")[1].rstrip(")"))
+        self.assertEqual(full.read_text().strip(), "x" * 500)
+
+    def test_messages_asks_and_answers(self):
+        from conclave import loop, messages
+        self.assertEqual(cli(self.root, "tell", "alpha", "use seed 7").returncode, 0)
+        self.assertEqual(cli(self.root, "tell", "nobody", "hi").returncode, 2)
+        r = cli(self.root, "ask", "may I delete the old cache?", lane="alpha", CONCLAVE_ROOT=str(self.root))
+        self.assertIn("question #2", r.stdout)
+        st = json.loads(cli(self.root, "status", "--json").stdout)
+        self.assertEqual([m["id"] for m in st["asks"]], [2])
+        self.assertEqual(st["cardinals"][0]["inbox"], [1])
+        text = loop._inbox_text(self.cfg, "alpha", 5)
+        self.assertIn("#1 from dean: use seed 7", text)
+        self.assertEqual(loop._inbox_text(self.cfg, "beta", 5), "")
+        self.assertEqual(cli(self.root, "answer", "2", "yes, delete it").returncode, 0)
+        self.assertIn("answer from pope", loop._inbox_text(self.cfg, "alpha", 6))
+        cli(self.root, "ack", "1", "2", lane="alpha")
+        self.assertEqual(messages.inbox(messages.all_(self.cfg), "alpha"), [])
+        self.assertIn("no open questions", cli(self.root, "asks").stdout)
+
+    def test_wait_conditions(self):
+        from conclave import messages, waits
+        self.assertEqual(cli(self.root, "wait", "--file", "x").returncode, 2)  # only a Cardinal's session may wait
+        self.assertEqual(cli(self.root, "wait", lane="alpha").returncode, 2)  # wait for what?
+        flag = self.tmp / "done.flag"
+        r = cli(self.root, "wait", "--file", str(flag), "--board-line", "EVAL DONE", "--max", "2h", lane="alpha")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        w = waits.read(self.cfg, "alpha")
+        self.assertIsNone(waits.check(self.cfg, "alpha", w))
+        board_append(self.cfg, "Results", "2026-01-01T00:00Z alpha: will launch on EVAL DONE")  # its own line
+        self.assertIsNone(waits.check(self.cfg, "alpha", w))
+        board_append(self.cfg, "Results", "2026-01-01T00:00Z beta: EVAL DONE seed-0")
+        self.assertIn("board line", waits.check(self.cfg, "alpha", w))
+        w["board"] = None
+        flag.touch()
+        self.assertIn("exists", waits.check(self.cfg, "alpha", w))
+        flag.unlink()
+        messages.add(self.cfg, "tell", "pope", "alpha", "stop that")
+        self.assertEqual(waits.check(self.cfg, "alpha", w), "a message arrived")
+        self.assertEqual(waits.parse_duration("1h30m"), 5400)
+        with self.assertRaises(config.ConfigError):
+            waits.parse_duration("soon")
+
+    def test_loops_get_the_projects_environment_not_the_callers(self):
+        from conclave import loop
+        os.environ.update(CLAUDECODE="1", CONCLAVE_NAME="alpha", STRAY_FROM_CALLER="x", TEST_ROUTER_KEY="k2")
+        try:
+            env = loop.session_env(self.cfg)  # no env file: the caller's, minus what its agent session set
+            self.assertNotIn("CLAUDECODE", env)
+            self.assertNotIn("CONCLAVE_NAME", env)
+            self.assertEqual(env["STRAY_FROM_CALLER"], "x")
+            (self.root / ".conclave/env").write_text('export MY_TOKEN="abc def"\nCONCLAVE_NAME=dean\n# note\nN=1 # one\n')
+            self.assertEqual(self.cfg.file_env(), {"MY_TOKEN": "abc def", "N": "1"})
+            env = loop.session_env(self.cfg)  # with one: a clean environment built from the file
+            self.assertEqual(env["MY_TOKEN"], "abc def")
+            self.assertNotIn("STRAY_FROM_CALLER", env)
+            self.assertNotIn("CONCLAVE_NAME", env)
+            self.assertEqual(env["TEST_ROUTER_KEY"], "k2")  # a key conclave.toml names is the project's
+            self.assertIn("PATH", env)
+        finally:
+            for k in ("CLAUDECODE", "CONCLAVE_NAME", "STRAY_FROM_CALLER"):
+                os.environ.pop(k, None)
+
+    def test_lock_timeout_log_queue_and_guard(self):
+        from conclave import loop
+        logs = self.tmp / "locklogs"
+        r = cli(self.root, "lock", "gpu", "--log-dir", str(logs), "--on-acquire", f"touch {self.tmp}/cleaned",
+                "--", sys.executable, "-c", "print('ran --with flags')", lane="alpha")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ran --with flags", r.stdout)
+        self.assertIn("ran --with flags", next(logs.glob("gpu-*-alpha.log")).read_text())
+        self.assertTrue((self.tmp / "cleaned").exists())
+        r = cli(self.root, "lock", "gpu", "--timeout", "0.02", "--", sys.executable, "-c", "import time; time.sleep(30)")
+        self.assertEqual(r.returncode, 124)
+        self.assertEqual(loop.lock_queue(self.cfg), {})
+        (self.root / "conclave.toml").write_text(BASE + f'\n[compute]\nguard = "cat {self.tmp}/pkgs"\n')
+        (self.tmp / "pkgs").write_text("numpy 2.1\n")
+        self.assertEqual(cli(self.root, "lock", "gpu", "--", "true").returncode, 0)
+        (self.tmp / "pkgs").write_text("numpy 1.26\n")  # another lane changed the shared environment
+        r = cli(self.root, "lock", "gpu", "--", "true")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("shared environment changed", r.stderr)
+        self.assertEqual(cli(self.root, "lock", "gpu", "--accept-guard", "--", "true").returncode, 0)
+        self.assertEqual(cli(self.root, "lock", "gpu", "--", "true").returncode, 0)
+
+    def test_logs_scan_finds_and_redacts_secrets_and_fragments(self):
+        secret = "s3cr3t-" + "A1b2C3d4" * 4
+        (self.root / ".conclave/env").write_text(f"MY_SERVICE_TOKEN={secret}\n")
+        log = self.root / ".conclave/logs/alpha-1204T0100-1.log"
+        log.write_text(f"ok\nps: run --token {secret[:14]}\nfull {secret}\ngit push https://ghp_{'a' * 36}@github.com\n")
+        r = cli(self.root, "logs", "--scan")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn(secret[:14], r.stdout)  # the report never repeats the secret
+        self.assertIn("alpha-1204T0100-1.log:2", r.stdout)
+        self.assertIn("GitHub token", r.stdout)
+        self.assertEqual(cli(self.root, "logs", "--scan", "--redact").returncode, 0)
+        text = log.read_text()
+        self.assertNotIn(secret[:12], text)
+        self.assertNotIn("ghp_", text)
+        self.assertEqual(cli(self.root, "logs", "--scan").returncode, 0)
+
+    def test_assign_replaces_the_brief_and_retire_hides_the_lane(self):
+        lane = self.root / ".conclave/lanes/alpha.md"
+        lane.write_text(lane.read_text() + "\n## Update\nthis outranks your older lane text\n")
+        r = cli(self.root, "assign", "alpha", "-", stdin="# Tokenizer v2\n\nRebuild the vocab.\n")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertNotIn("outranks", lane.read_text())
+        self.assertIn("Rebuild the vocab.", lane.read_text())
+        self.assertEqual(len(list((self.root / ".conclave/lanes/archive").glob("alpha-*.md"))), 1)
+        cli(self.root, "retire", "gamma")
+        st = json.loads(cli(self.root, "status", "--json").stdout)
+        self.assertEqual([c["name"] for c in st["cardinals"]], ["alpha", "beta"])
+        self.assertEqual(st["cardinals"][0]["assignment"], "Tokenizer v2")
+        self.assertEqual(st["cardinals"][0]["state"], "not started")
+        self.assertIn("gamma", cli(self.root, "status", "--all").stdout)
+        self.assertIn("health:", cli(self.root, "status", "--health").stdout)
+        report = cli(self.root, "watch", "--once").stdout
+        self.assertIn("## Waiting on the Pope", report)
+        self.assertIn("### alpha: not started", report)
+
+    def test_status_tells_waiting_stalled_and_dead_apart(self):
+        import time
+        from conclave import loop
+        from conclave.cli import _lane_state, _last_session
+        now = time.time()
+        me = os.getpid()
+        self.assertEqual(_lane_state(self.cfg, {"sessions": 3, "running": True, "started_ts": now - 600}, me, False, False)[0], "working")
+        s = _lane_state(self.cfg, {"sessions": 3, "next_wake_ts": now + 500, "sleep_reason": "back-off"}, me, False, False)
+        self.assertEqual(s[0], "sleeping")
+        self.assertIn("8m", s[1])
+        w = {"sessions": 3, "next_wake_ts": now + 500, "next_wake": "x", "waiting_for": "file a"}
+        self.assertEqual(_lane_state(self.cfg, w, me, False, False)[0], "waiting")
+        self.assertEqual(_lane_state(self.cfg, {"sessions": 3, "next_wake_ts": now - 2400}, me, False, False)[0], "stalled")
+        self.assertEqual(_lane_state(self.cfg, {"sessions": 3}, None, False, False)[0], "dead")
+        self.assertEqual(_lane_state(self.cfg, {"sessions": 3}, None, True, False)[0], "paused")
+        self.assertIn("killed at its time limit", _last_session({"last_exit": -1, "last_duration_s": 7210}))
+        log = self.tmp / "s.log"
+        log.write_text("Not logged in · Please run /login\n")
+        self.assertEqual(loop.diagnose(1, True, log), "auth failed")
+        self.assertEqual(loop.diagnose(-1, False, log), "timed out")
+
+
+WAITING_AGENT = textwrap.dedent("""\
+    #!/bin/bash
+    # commits nothing: without `conclave wait` each of these sessions would cost a 10-minute back-off
+    echo "$1" > "prompt-$CONCLAVE_SESSION.txt"
+    if [ "$CONCLAVE_SESSION" = 1 ]; then
+      ( sleep 1; touch "$FLAG" ) &
+      "$PYTHON" -m conclave wait --file "$FLAG" --max 5m
+    fi
+""")
+
+
+class WaitLoopTests(unittest.TestCase):
+    def test_a_waiting_lane_sleeps_until_its_condition_instead_of_backing_off(self):
+        tmp = Path(tempfile.mkdtemp())
+        agent = tmp / "agent.sh"
+        agent.write_text(WAITING_AGENT)
+        agent.chmod(0o755)
+        root = make_repo(tmp, f"""
+            [conclave]
+            name = "waits"
+            goal = "g"
+            [[cardinals]]
+            name = "solo"
+            runner = "custom"
+            command = ["{agent}", "{{prompt}}"]
+            [loop]
+            max_sessions = 2
+            backoff_s = 600
+            push = false
+            [limits]
+            max_command_min = 60
+        """)
+        cfg = config.load(root)
+        scaffold(cfg)
+        from conclave import messages
+        messages.add(cfg, "tell", "pope", "solo", "prefer seed 7")
+        r = cli(root, "loop", "solo", PYTHON=sys.executable, FLAG=str(tmp / "job.done"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = (root / ".conclave/logs/loop-solo.log").read_text()
+        self.assertIn("waiting for file", log)
+        self.assertIn("woke early", log)
+        self.assertNotIn("backing off", log)
+        self.assertEqual(json.loads((root / ".conclave/run/solo.json").read_text())["sessions"], 2)
+        prompt = (root / ".conclave/worktrees/solo/prompt-1.txt").read_text()
+        self.assertIn("#1 from pope: prefer seed 7", prompt)
+        self.assertIn("cut off after 60 minutes", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

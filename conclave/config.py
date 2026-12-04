@@ -64,6 +64,7 @@ class Compute:
     exec_prefix: list[str] = field(default_factory=list)  # remote: e.g. ["ssh", "gpu-box"]
     remote_dir: str = ""  # remote: where the repo is cloned on the box
     locks: list[str] = field(default_factory=list)  # shared scarce resources, e.g. ["gpu"]
+    guard: str = ""  # shell command run before each locked job; the job is refused if its output changed
 
 
 @dataclass
@@ -74,6 +75,23 @@ class Loop:
     fast_exit_s: int = 300
     max_sessions: int = 0  # 0 = until stopped
     push: bool = True
+    max_backoff_s: int = 3600  # the back-off doubles for each fast exit in a row, up to this
+    max_wait_min: int = 360  # the longest a lane may sleep on `conclave wait` before it is woken anyway
+
+
+@dataclass
+class Board:
+    keep: int = 200  # live lines per section in COORD.md; older ones move to board-archive/ (0 = keep all)
+    max_line: int = 600  # longer posts are cut, with the full text saved under board-notes/ (0 = no cap)
+
+
+@dataclass
+class Limits:
+    """Limits of the box itself, quoted to every agent and used as the default `conclave lock` timeout."""
+
+    max_command_min: int = 0  # the provider cuts any single command after this long (0 = no limit)
+    idle_timeout_min: int = 0  # an idle sandbox is deleted after this long (0 = never)
+    notes: str = ""
 
 
 @dataclass
@@ -101,10 +119,30 @@ class Config:
     compute: Compute
     loop: Loop
     pope: Pope
+    board: Board = field(default_factory=Board)
+    limits: Limits = field(default_factory=Limits)
+    env_file: str = ""
 
     @property
     def workdir(self) -> Path:
         return self.root / WORKDIR_NAME
+
+    @property
+    def env_path(self) -> Path | None:
+        """The project's own env file: [conclave] env_file, or .conclave/env if it exists."""
+        if self.env_file:
+            return (self.root / Path(self.env_file).expanduser()).resolve()
+        p = self.workdir / "env"
+        return p if p.exists() else None
+
+    def file_env(self) -> dict[str, str]:
+        p = self.env_path
+        if not p:
+            return {}
+        try:
+            return parse_env(p.read_text())
+        except OSError as e:
+            raise ConfigError(f"env_file {p}: {e}") from e
 
     def cardinal(self, name: str) -> Member:
         for c in self.cardinals:
@@ -118,6 +156,27 @@ class Config:
         if m.provider not in self.providers:
             raise ConfigError(f"{m.role} {m.name!r} uses unknown provider {m.provider!r}")
         return self.providers[m.provider]
+
+
+IDENTITY_VARS = ("CONCLAVE_NAME", "CONCLAVE_ROLE", "CONCLAVE_SESSION", "CONCLAVE_AS")  # set per session, never from a file
+
+
+def parse_env(text: str) -> dict[str, str]:
+    """KEY=VALUE lines (optional `export`, quotes, # comments). Identity variables are ignored."""
+    out: dict[str, str] = {}
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#") or "=" not in ln:
+            continue
+        k, v = ln.removeprefix("export ").split("=", 1)
+        k, v = k.strip(), v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+            v = v[1:-1]
+        elif " #" in v:
+            v = v.split(" #", 1)[0].rstrip()
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k) and k not in IDENTITY_VARS:
+            out[k] = v
+    return out
 
 
 def find_root(start: Path | None = None) -> Path:
@@ -179,7 +238,7 @@ def load(root: Path | None = None) -> Config:
     comp = raw.get("compute", {})
     compute = Compute(
         backend=comp.get("backend", "local"), exec_prefix=list(comp.get("exec_prefix", [])),
-        remote_dir=comp.get("remote_dir", ""), locks=list(comp.get("locks", [])),
+        remote_dir=comp.get("remote_dir", ""), locks=list(comp.get("locks", [])), guard=comp.get("guard", ""),
     )
     if compute.backend not in {"local", "remote"}:
         raise ConfigError("compute.backend must be \"local\" or \"remote\"")
@@ -190,11 +249,15 @@ def load(root: Path | None = None) -> Config:
     loop = Loop(**{k: lp[k] for k in Loop.__dataclass_fields__ if k in lp})
     pp = raw.get("pope", {})
     pope = Pope(**{k: pp[k] for k in Pope.__dataclass_fields__ if k in pp})
+    bd, lm = raw.get("board", {}), raw.get("limits", {})
+    board = Board(**{k: bd[k] for k in Board.__dataclass_fields__ if k in bd})
+    limits = Limits(**{k: lm[k] for k in Limits.__dataclass_fields__ if k in lm})
 
     cfg = Config(
         root=root, name=c.get("name", root.name), goal=c.get("goal", ""), done_when=c.get("done_when", ""),
         budget=c.get("budget", ""), rules=list(c.get("rules", [])), base_branch=c.get("base_branch", "main"),
         providers=providers, dean=dean, cardinals=cardinals, devils=devils, compute=compute, loop=loop, pope=pope,
+        board=board, limits=limits, env_file=c.get("env_file", ""),
     )
     for m in [dean, *cardinals, *devils]:
         cfg.provider_for(m)  # validates provider names

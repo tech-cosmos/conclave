@@ -176,7 +176,11 @@ conclave.toml              every role → runner / model / provider; compute; lo
   CONCLAVE.md              the rules every Cardinal reads first (yours to edit)
   DEAN.md                  the Dean's playbook, filled in for this Conclave
   COORD.md                 the shared board: Pope's decisions · Claims · Results · Handoffs · Requests · Pings
-  lanes/<name>.md          one brief per Cardinal
+  board-archive/<day>.md   older board lines (COORD.md keeps the newest 200 per section)
+  messages.json            direct messages and questions for the Pope (`tell`, `ask`, `answer`)
+  env                      optional: the team's keys (KEY=value, chmod 600); every command and loop reads it
+  lanes/<name>.md          one brief per Cardinal (`conclave assign` replaces it and archives the old one)
+  WATCH.md                 the latest `conclave watch` report
   worktrees/<name>/        each Cardinal's checkout on branch conclave/<name>, with STATE-<name>.md and NOTES-<name>.md
   devils/<round>.md        every Devils round, answers side by side
   logs/                    loop logs and full session transcripts
@@ -192,7 +196,12 @@ What's built in, so you don't have to ask:
   writing at once lose nothing.
 - **An idle Cardinal gets paused**, not handed busywork.
 - **Back-off.** A session that dies in seconds without a commit (expired login, usage limit, outage)
-  backs off instead of burning the budget.
+  backs off instead of burning the budget, longer each time; `status` says which it was.
+- **Waiting costs nothing.** A Cardinal that depends on a long job ends its session with
+  `conclave wait --file results.json` (or a board line, a free lock, a time, an answer) and its loop
+  sleeps until that holds, instead of waking every 15 minutes to look.
+- **The CLI signs and stamps every board line.** Posts from outside a Cardinal's session are never
+  recorded under a Cardinal's name, and `conclave board --since last` shows each reader only what is new.
 - **Shared hardware.** `conclave lock gpu -- python bench.py` serializes timing runs, so numbers from
   Cardinals sharing one GPU stay clean.
 - **The Pope's veto.** Rule changes, deletions, anything public, new logins and overspending all go to you first.
@@ -204,15 +213,22 @@ What's built in, so you don't have to ask:
 | `conclave demo [dir]` | Try it: a throwaway repo with a slow script, the wizard pre-filled, one short Cardinal session, before/after numbers. |
 | `conclave init` | Wizard: writes `conclave.toml` and `.conclave/`. Detects installed CLIs and API keys. `--yes` for no questions. |
 | `conclave doctor [--ping]` | Checks git, runners and keys; `--ping` makes one tiny call per Devil provider. |
-| `conclave start [names]` / `resume` | Start (or restart) Cardinal loops in the background. |
-| `conclave status [--json]` | Who's working, sessions, last commits, claims, requests, pings. |
+| `conclave start [names]` / `resume` | Start (or restart) Cardinal loops in the background, in the project's own environment; says whether the first session really began. Wakes a sleeping lane. |
+| `conclave status [--health] [--all] [--json]` | Per lane: working / waiting (for what) / sleeping (until when) / stalled / dead, last session, assignment, last post. Then questions for the Pope, unread messages, lock queues. `--health` adds failed pushes, limit exits, fast exits, unpushed work. |
+| `conclave watch [--every 1h] [--ping] [--detach]` | The steward on the box: writes `.conclave/WATCH.md` on a schedule and can ping you the summary. `--once` for cron, `--stop` to end it. |
+| `conclave tell <lane> "<msg>"` | A direct message, put into that lane's next session prompt (and it wakes a sleeping lane). Stays in `status` until `conclave ack <id>`. |
+| `conclave ask "<question>" [--wait]` / `asks` / `answer <id> "<text>"` | The Pope's queue: agents ask (you get notified), you answer from anywhere, the asker is woken with the answer. |
+| `conclave assign <lane> <brief.md>` | Replace a lane's brief (the old one is archived). |
+| `conclave retire <lane>` | Stop a lane for good and hide it from `status`. |
+| `conclave wait --file/--board-line/--lock-free/--until/--answer` · `conclave sleep 45m` | For Cardinals: start my next session when this holds. |
 | `conclave devils "<brief>" [-f file] [--only name]...` | One Devils round, in parallel. Answers land in `.conclave/devils/`. |
 | `conclave pause [names] [--now]` | Stop after the current session (`--now` kills it). Warns about unpushed work. |
 | `conclave end [--out path]` | Stop everything, check every branch is pushed, write the report (e.g. into your Obsidian vault). |
 | `conclave ping "<msg>"` | Notify the Pope: desktop, phone (`ntfy:<topic>`) or any command. |
-| `conclave board <Section> "<line>"` | Append a line to COORD.md (Cardinals use this). |
-| `conclave lock <name> -- <cmd>` | Run a command holding a shared lock (one GPU, one judge). |
-| `conclave logs <name>` | Tail a Cardinal's latest session transcript. |
+| `conclave board <section> "<line>" [--as pope\|dean]` | Post a line to COORD.md, stamped and signed by the CLI. Sections take any case or a prefix (`decisions`, `res`, `req`). |
+| `conclave board [section] --since last\|2h\|09:30 [--from name] [--json]` | Read the board in time order across sections; `last` = since you last asked. |
+| `conclave lock <name> [--timeout min] [--log-dir d] [--on-acquire cmd] [--detach] -- <cmd>` | Run a command holding a shared lock (one GPU, one judge). `--detach` queues it so it survives the caller. |
+| `conclave logs <name>` · `conclave logs --scan [--redact]` | Tail a Cardinal's latest session transcript; or check every session log for keys and tokens before you publish them. |
 | `conclave dean` | Open your Dean agent with the playbook loaded. |
 
 ## Remote compute (GPU boxes, sandboxes)
@@ -232,6 +248,43 @@ Every command except `init` and `dean` is forwarded to the box. Set `[pope] noti
 reach your phone. **Cloud sandboxes are sometimes deleted when stopped**, so run `conclave end` first: it warns
 about anything unpushed.
 
+Put the team's keys in `.conclave/env` on the box (`KEY=value` lines, `chmod 600`; or point `[conclave] env_file`
+at another file). Every `conclave` command reads it by itself, and each loop runs in a clean environment built
+from it, so a lane started from inside another agent's session does not inherit that session's login. Tell the
+agents the box's limits, and let the steward report while your laptop is shut:
+
+```toml
+[limits]
+max_command_min = 60     # the provider cuts any command after this (also the default `conclave lock` timeout)
+idle_timeout_min = 30    # an idle sandbox is deleted after this
+
+[compute]
+guard = "pip freeze | sort"   # a locked job is refused if this output changed since the last one
+```
+
+```bash
+conclave watch --every 1h --ping --detach   # on the box: a report in .conclave/WATCH.md and on your phone
+conclave asks                               # from anywhere: what is waiting on you
+conclave answer 7 "yes, two more GPU hours"
+```
+
+## `status --json`
+
+`conclave status --json` is meant for scripts. Top level: `name`, `goal`, `now`, `stopped`, `cardinals`,
+`asks` (open questions), `messages` (unacknowledged), `locks` (`{name: [holder, waiters...]}`), `claims`,
+`requests`, `pings`. Each Cardinal:
+
+| Field | Meaning |
+|---|---|
+| `state`, `detail` | `working`, `waiting`, `sleeping`, `stalled`, `dead`, `paused`, `retired`, `finished`, `not started`, and one sentence of why |
+| `pid`, `sessions`, `running`, `started` | loop process (null if none), session count, whether a session is running and since when |
+| `running_for_s`, `wakes_in_s`, `next_wake`, `waiting_for`, `sleep_reason` | timing of the current session or the current sleep |
+| `last_exit`, `last_result`, `last_duration_s`, `last_end`, `last_log`, `last_session` | how the last session ended: `ok`, `failed`, `timed out`, `auth failed`, `usage limit`, `runner missing` |
+| `assignment`, `last_commit`, `last_board`, `state_head`, `inbox` | what it is working on, its last commit and board post, the top of its STATE file, unread message ids |
+| `health` | `loop_alive`, `fast_exits_in_a_row`, `limit_exits`, `auth_failures`, `timeouts`, `push_failures`, `last_push_error`, `last_push_ok`, `unpushed` |
+
+`conclave board --json` and `conclave asks --json` give the board and the question queue the same way.
+
 ## Safety
 
 Cardinals run unattended **with full permissions in their worktree** (`claude --dangerously-skip-permissions`,
@@ -242,7 +295,7 @@ your provider dashboards enforce. Devils that run on an agent CLI are started re
 
 ## Status
 
-`v0.1`: the loop, the board, the Devils, the skills, and local and remote compute all work. They're covered by
+`v0.2`: the loop, the board, the Devils, the skills, and local and remote compute all work. They're covered by
 tests that use a stand-in agent (`python -m unittest discover tests`), and were checked end to end with real
 Claude Code Cardinals and OpenRouter Devils. Next up: a live web view of the board, cost tracking per
 Cardinal, and first-class Daytona/Modal backends. Issues and PRs are welcome.

@@ -9,11 +9,12 @@ import subprocess
 import urllib.request
 
 from conclave.config import Config
-from conclave.workspace import board_append, utcnow
+from conclave.workspace import board_post
 
 
-def ping(cfg: Config, message: str, sender: str = "dean") -> str:
-    board_append(cfg, "Pings", f"{utcnow()} {sender}: {message}")
+def ping(cfg: Config, message: str, sender: str = "dean", log: bool = True) -> str:
+    if log:
+        board_post(cfg, "Pings", sender, message)
     how = cfg.pope.notify
     title = f"Conclave {cfg.name}"
     try:

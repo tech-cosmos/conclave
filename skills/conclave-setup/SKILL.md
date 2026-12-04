@@ -119,6 +119,26 @@ locks = ["gpu"]                    # Cardinals time things inside: conclave lock
 Every `conclave` command except `init` and `dean` is then forwarded to the box. Use `notify = "ntfy:<topic>"`
 under `[pope]` so pings reach the phone from the box.
 
+On the box:
+- Put keys in `.conclave/env` (`KEY=value` lines, `chmod 600`), or set `env_file = "..."` under `[conclave]`.
+  Every `conclave` command reads it, so nothing has to be sourced first, and each loop runs in a clean
+  environment built from it. Do not put `CONCLAVE_NAME` in it: identity is per session (it is ignored).
+- Write the box's limits down so every agent is told them:
+  ```toml
+  [limits]
+  max_command_min = 60     # longest single command; also the default `conclave lock` timeout
+  idle_timeout_min = 30    # an idle sandbox is deleted after this
+  ```
+- Shared environment (one Python for several lanes)? `guard = "pip freeze | sort"` under `[compute]` makes
+  `conclave lock` refuse a job when that output changed since the last one.
+- The Pope's laptop will be shut: `conclave watch --every 1h --ping --detach` reports from the box.
+- Loops and the watch do not restart by themselves after a box reboot: run `conclave start` (and the
+  watch) from the box's own startup, e.g. a systemd user unit or `@reboot` cron line.
+
+Tuning, all optional: `[loop] max_backoff_s` (cap for the growing back-off, default 3600), `max_wait_min`
+(longest `conclave wait`, default 360); `[board] keep` (live lines per section, default 200) and `max_line`
+(default 600).
+
 ## 5. Check it
 
 `conclave doctor --ping` must show no `!!`. Typical fixes: export the missing key; install or log in to

@@ -9,12 +9,14 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from conclave import __version__, devils, loop, notify, runners
-from conclave.config import CONFIG_NAME, ConfigError, Config, find_root, load
+from conclave import __version__, devils, loop, messages, notify, runners, scan, waits
+from conclave.config import CONFIG_NAME, NAME_RE, ConfigError, Config, find_root, load, parse_env
 from conclave.providers import ProviderError, chat
-from conclave.workspace import (board_append, board_section, git, has_remote, is_git_repo, scaffold, unpushed,
+from conclave.workspace import (BOARD_SECTIONS, LANE_PLACEHOLDER, board_entries, board_new, board_post, board_section,
+                                branch, git, has_remote, is_git_repo, lane_file, scaffold, section_name, unpushed,
                                 utcnow, worktree)
 
 C = {"b": "\033[1m", "d": "\033[2m", "r": "\033[31m", "g": "\033[32m", "y": "\033[33m", "x": "\033[0m"}
@@ -158,6 +160,14 @@ def cmd_init(a: argparse.Namespace) -> int:
         "[compute]",
         'backend = "local"     # or "remote" with exec_prefix = ["ssh", "gpu-box"] and remote_dir = "~/repo"',
         'locks = []            # shared scarce things, e.g. ["gpu"]; use: conclave lock gpu -- python bench.py',
+        '# guard = "pip freeze | sort"   # run before each locked job; the job is refused if the output changed',
+        "",
+        "# Keys and logins for the team go in .conclave/env (KEY=value lines, chmod 600; or set env_file under",
+        "# [conclave]). Every conclave command reads it, and loops run in an environment built from it.",
+        "",
+        "# [limits]             # limits of the box itself, told to every agent",
+        "# max_command_min = 60     # the provider cuts any command after this long (also the default lock timeout)",
+        "# idle_timeout_min = 30    # an idle sandbox is deleted after this long",
         "",
         "[loop]",
         "session_timeout_min = 90",
@@ -165,6 +175,10 @@ def cmd_init(a: argparse.Namespace) -> int:
         "backoff_s = 900       # after a session that dies fast (auth, usage limit, outage)",
         "max_sessions = 0      # 0 = until paused",
         "push = true           # push each Cardinal's branch after every session (if the repo has a remote)",
+        "",
+        "[board]",
+        "keep = 200            # live lines per section in COORD.md; older ones move to .conclave/board-archive/",
+        "max_line = 600        # longer posts are cut, with the full text saved under .conclave/board-notes/",
     ]
     if getattr(a, "demo", False):  # one short session, nothing pushed
         lines = [{"session_timeout_min = 90": "session_timeout_min = 15",
@@ -200,7 +214,6 @@ def _run_slow(path: Path) -> str:
 def cmd_demo(a: argparse.Namespace) -> int:
     """A throwaway repo with one slow script, the real wizard pre-filled, one short Cardinal session, a verdict."""
     import tempfile
-    import time
     root = Path(a.dir).expanduser() if a.dir else Path(tempfile.mkdtemp(prefix="conclave-demo-"))
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
@@ -247,7 +260,7 @@ def cmd_demo(a: argparse.Namespace) -> int:
         time.sleep(3)
         while loop.alive(cfg, c.name):
             for ln in board_section(cfg, "Claims") + board_section(cfg, "Results") + board_section(cfg, "Pings"):
-                if ln not in seen and "dean: started" not in ln:
+                if ln not in seen and "conclave: started" not in ln:
                     seen.add(ln)
                     say(f"\r  {{g}}board{{x}} {ln.lstrip('- ')}")
             print(f"\r  {int(time.time() - t0)}s ", end="", flush=True)
@@ -289,6 +302,15 @@ def cmd_doctor(cfg: Config, a: argparse.Namespace) -> int:
          "add one, or set loop.push = false")
     line(bool(cfg.goal and "<" not in cfg.goal), "goal is set", "edit [conclave] goal")
     line(bool(cfg.cardinals), "at least one Cardinal")
+    ep = cfg.env_path
+    if ep:
+        line(ep.exists(), f"env file {ep}", "create it, or remove env_file from conclave.toml")
+        if ep.exists():
+            line(ep.stat().st_mode & 0o077 == 0, "env file is private (chmod 600)", f"chmod 600 {ep}")
+            raw = ep.read_text()
+            line(not any(v in raw for v in ("CONCLAVE_NAME", "CONCLAVE_ROLE", "CONCLAVE_AS")),
+                 "env file sets no identity", "remove CONCLAVE_NAME/ROLE/AS from it: they are ignored (use --as)")
+            line(bool(parse_env(raw)), "env file has KEY=value lines")
     for m in [cfg.dean, *cfg.cardinals, *cfg.devils]:
         if m.runner == "api":
             line(True, f"{m.role} {m.name}: api call")
@@ -316,12 +338,49 @@ def cmd_doctor(cfg: Config, a: argparse.Namespace) -> int:
     return 1 if bad else 0
 
 
-# ---------------------------------------------------------------- start / pause / status
+# ---------------------------------------------------------------- who is calling
+
+def whoami(cfg: Config, explicit: str | None = None, default: str = "dean") -> str:
+    """The author of a post or message. A session's identity is set by its loop (CONCLAVE_NAME together with
+    CONCLAVE_SESSION), never by an env file or a sourced shell, so the Pope's posts are not signed "dean"."""
+    me = os.environ.get("CONCLAVE_NAME") if os.environ.get("CONCLAVE_SESSION") else None
+    explicit = explicit or (None if me else os.environ.get("CONCLAVE_AS"))
+    if explicit:
+        if not NAME_RE.match(explicit):
+            raise ConfigError(f"--as {explicit!r}: use pope, dean or a Cardinal's name")
+        if explicit != me and explicit in [c.name for c in cfg.cardinals]:
+            raise ConfigError(f"only {explicit}'s own session can act as {explicit}; from outside use --as pope or --as dean")
+        return explicit
+    return me or default
+
+
+def my_lane(cfg: Config, what: str) -> str:
+    me = os.environ.get("CONCLAVE_NAME") if os.environ.get("CONCLAVE_SESSION") else None
+    if not me or me not in [c.name for c in cfg.cardinals]:
+        raise ConfigError(f"`conclave {what}` is for a Cardinal inside its own session (it tells that Cardinal's loop "
+                          "when to start the next one)")
+    return me
+
+
+def dur(s: float) -> str:
+    s = max(0, int(s))
+    if s < 90:
+        return f"{s}s"
+    if s < 5400:
+        return f"{s // 60}m"
+    return f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+# ---------------------------------------------------------------- start / pause / retire / assign
+
+def retired(cfg: Config, name: str) -> bool:
+    return loop.retired_path(cfg, name).exists()
+
 
 def _names(cfg: Config, names: list[str]) -> list[str]:
     for n in names:
         cfg.cardinal(n)
-    return names or [c.name for c in cfg.cardinals]
+    return names or [c.name for c in cfg.cardinals if not retired(cfg, c.name)]
 
 
 def cmd_start(cfg: Config, a: argparse.Namespace) -> int:
@@ -329,8 +388,10 @@ def cmd_start(cfg: Config, a: argparse.Namespace) -> int:
     names = _names(cfg, a.names)
     if not a.names:
         (cfg.workdir / "STOP").unlink(missing_ok=True)
+    started: dict[str, int] = {}
     for n in names:
         (cfg.workdir / f"STOP-{n}").unlink(missing_ok=True)
+        loop.retired_path(cfg, n).unlink(missing_ok=True)
         m = cfg.cardinal(n)
         if m.runner == "api":
             say(f"  {{r}}{n}: runner api cannot be a Cardinal (no tools){{x}}")
@@ -340,18 +401,50 @@ def cmd_start(cfg: Config, a: argparse.Namespace) -> int:
             continue
         pid = loop.alive(cfg, n)
         if pid:
-            say(f"  {n}: already running (pid {pid})")
+            st = loop.read_state(cfg, n)
+            if st.get("running"):
+                say(f"  {n}: already running (pid {pid}), in session {st.get('sessions')}")
+            else:
+                loop.wake_path(cfg, n).touch()
+                say(f"  {n}: already running (pid {pid}); woken, its next session starts now")
             continue
         from conclave.workspace import ensure_worktree
         ensure_worktree(cfg, m)
+        started[n] = loop.read_state(cfg, n).get("sessions", 0)
         pid = loop.spawn(cfg, n)
         say(f"  {{g}}{n}{{x}}: started (pid {pid}) in {worktree(cfg, m).relative_to(cfg.root)}")
-    board_append(cfg, "Results", f"{utcnow()} dean: started {', '.join(names)}")
+    if started:
+        _confirm_started(cfg, started)
+        board_post(cfg, "Results", "conclave", f"started {', '.join(started)}")
     return 0
+
+
+def _confirm_started(cfg: Config, started: dict[str, int], wait_s: float = 3.0) -> None:
+    """A failed login looks like success for the first second: look again, and say what the first session did."""
+    time.sleep(wait_s)
+    for n, before in started.items():
+        st = loop.read_state(cfg, n)
+        began = st.get("sessions", 0) > before
+        if began and st.get("running"):
+            say(f"    {n}: session {st['sessions']} is running")
+        elif began and st.get("last_result") == "ok":
+            say(f"    {n}: session {st['sessions']} already finished ({st.get('last_duration_s')}s)")
+        elif began:
+            say(f"    {{r}}{n}: session {st['sessions']} ended at once: {st.get('last_result')}{{x}} "
+                f"(exit {st.get('last_exit')}). See `conclave logs {n}`.")
+        elif not loop.alive(cfg, n):
+            log = cfg.workdir / "logs" / f"loop-{n}.log"
+            last = log.read_text().splitlines()[-2:-1] if log.exists() else []
+            out = (cfg.workdir / "logs" / f"loop-{n}.out")
+            err = out.read_text().strip().splitlines()[-1:] if out.exists() else []
+            say(f"    {{r}}{n}: the loop exited without starting a session{{x}}: {' '.join(last + err)[:200]}")
+        else:
+            say(f"    {n}: loop is up, first session not started yet (check `conclave status`)")
 
 
 def cmd_pause(cfg: Config, a: argparse.Namespace) -> int:
     names = _names(cfg, a.names)
+    scaffold(cfg)
     if not a.names:
         (cfg.workdir / "STOP").touch()
     for n in names:
@@ -364,6 +457,20 @@ def cmd_pause(cfg: Config, a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_retire(cfg: Config, a: argparse.Namespace) -> int:
+    for n in a.names:
+        cfg.cardinal(n)
+    scaffold(cfg)
+    for n in a.names:
+        (cfg.workdir / f"STOP-{n}").touch()
+        loop.retired_path(cfg, n).touch()
+        if a.now:
+            loop.kill(cfg, n)
+        say(f"  {n}: retired (hidden from `conclave status`; `conclave start {n}` brings it back)")
+    _check_pushed(cfg, a.names)
+    return 0
+
+
 def _check_pushed(cfg: Config, names: list[str]) -> None:
     for n in names:
         u = unpushed(cfg, cfg.cardinal(n))
@@ -371,43 +478,204 @@ def _check_pushed(cfg: Config, names: list[str]) -> None:
             say(f"  {{y}}{n}: {u}{{x}} (push before deleting any machine)")
 
 
-def status_data(cfg: Config) -> dict:
-    out = {"name": cfg.name, "goal": cfg.goal, "stopped": (cfg.workdir / "STOP").exists(), "cardinals": []}
+def assignment(cfg: Config, c) -> str:
+    """One line: what the lane is working on now (the head of its current brief)."""
+    lf = lane_file(cfg, c)
+    lines = lf.read_text().splitlines() if lf.exists() else []
+    for head in ("## Current assignment", "## What this lane is for"):
+        if head in lines:
+            for ln in lines[lines.index(head) + 1:]:
+                if ln.startswith("## "):
+                    break
+                ln = ln.strip().lstrip("#").strip()
+                if ln and not ln.startswith("Assigned ") and LANE_PLACEHOLDER not in ln:
+                    return ln
+    return c.lane.splitlines()[0] if c.lane else ""
+
+
+def cmd_assign(cfg: Config, a: argparse.Namespace) -> int:
+    c = cfg.cardinal(a.name)
+    brief = (sys.stdin.read() if a.file == "-" else Path(a.file).expanduser().read_text()).strip()
+    if not brief:
+        say("{r}The brief is empty.{x}")
+        return 1
+    who = whoami(cfg, a.sender)
+    scaffold(cfg)
+    lf = lane_file(cfg, c)
+    old = None
+    if lf.exists():
+        arch = lf.parent / "archive"
+        arch.mkdir(exist_ok=True)
+        old = arch / f"{c.name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.md"
+        lf.rename(old)
+    lf.write_text(
+        f"# Lane: {c.name}\n\nYour branch: `{branch(c)}` (a worktree of the main repo; your working directory).\n\n"
+        f"## Current assignment\n\nAssigned {utcnow()} by {who}. This is the whole brief: it replaces every earlier "
+        f"one for this lane, and nothing from an older brief still applies unless it is repeated here.\n\n{brief}\n")
+    say(f"{{g}}{c.name}{{x}}: new assignment: {assignment(cfg, c)[:100]}")
+    if old:
+        say(f"  {{d}}old brief archived: {old.relative_to(cfg.root)}{{x}}")
+    board_post(cfg, "Results", who, f"assigned {c.name}: {assignment(cfg, c)[:200]}")
+    if loop.alive(cfg, c.name) and not loop.read_state(cfg, c.name).get("running"):
+        loop.wake_path(cfg, c.name).touch()
+    return 0
+
+
+# ---------------------------------------------------------------- status / health
+
+def _lane_state(cfg: Config, st: dict, pid: int | None, paused: bool, is_retired: bool) -> tuple[str, str]:
+    """(state, detail). States: working, waiting, sleeping, stalled, paused, retired, dead, finished, not started."""
+    now = time.time()
+    if pid:
+        if st.get("running"):
+            ran = now - st.get("started_ts", now)
+            if ran > cfg.loop.session_timeout_min * 60 + 300:
+                return "stalled", f"session {st.get('sessions')} has run {dur(ran)}, past its time limit"
+            return "working", f"session {st.get('sessions')} running for {dur(ran)}"
+        nw = st.get("next_wake_ts")
+        if nw is None:
+            return "sleeping", "next session starting"
+        if now > nw + 120:
+            return "stalled", f"its next session is {dur(now - nw)} overdue (loop pid {pid} alive but not moving)"
+        if st.get("waiting_for"):
+            return "waiting", f"for {st['waiting_for']}; wakes by {st.get('next_wake')} at the latest (in {dur(nw - now)})"
+        return "sleeping", f"next session in {dur(nw - now)} ({st.get('sleep_reason', 'pause')})"
+    if is_retired:
+        return "retired", ""
+    if paused:
+        return "paused", ""
+    if not st.get("sessions"):
+        return "not started", ""
+    if cfg.loop.max_sessions and st["sessions"] >= cfg.loop.max_sessions and not st.get("running"):
+        return "finished", f"max_sessions {cfg.loop.max_sessions} reached"
+    return "dead", ("its loop died in the middle of a session" if st.get("running") else
+                    "its loop is not running and nobody paused it") + "; `conclave start` restarts it"
+
+
+def _last_session(st: dict) -> str:
+    if "last_exit" not in st:
+        return ""
+    res = st.get("last_result") or ("timed out" if st["last_exit"] == -1 else "ok" if st["last_exit"] == 0 else "failed")
+    if res == "timed out":
+        res = "killed at its time limit"
+    elif res != "ok":
+        res += f" (exit {st['last_exit']})"
+    ago = f", ended {dur(time.time() - st['last_end_ts'])} ago" if st.get("last_end_ts") else ""
+    return f"{res} after {dur(st['last_duration_s'])}{ago}"
+
+
+def status_data(cfg: Config, all_: bool = False) -> dict:
+    """What `conclave status --json` prints. Field reference: README, "status --json"."""
+    out = {"name": cfg.name, "goal": cfg.goal, "now": utcnow(), "stopped": (cfg.workdir / "STOP").exists(),
+           "cardinals": []}
+    entries = board_entries(cfg)
+    msgs = messages.all_(cfg)
+    pushing = cfg.loop.push and has_remote(cfg.root)
     for c in cfg.cardinals:
+        is_retired = retired(cfg, c.name)
+        if is_retired and not all_:
+            continue
         wt = worktree(cfg, c)
         st = loop.read_state(cfg, c.name)
+        pid = loop.alive(cfg, c.name)
+        paused = (cfg.workdir / f"STOP-{c.name}").exists()
         last = git(wt, "log", "-1", "--format=%cr: %s", check=False) if wt.exists() else ""
         state_file = wt / f"STATE-{c.name}.md"
+        state, detail = _lane_state(cfg, st, pid, paused or out["stopped"], is_retired)
+        mine = [e for e in entries if e["from"] == c.name]
+        now = time.time()
         out["cardinals"].append({
-            "name": c.name, "runner": c.runner, "model": c.model, "pid": loop.alive(cfg, c.name),
-            "paused": (cfg.workdir / f"STOP-{c.name}").exists(), **st, "last_commit": last,
+            "name": c.name, "runner": c.runner, "model": c.model, "pid": pid, "paused": paused,
+            "retired": is_retired, "state": state, "detail": detail, **st,
+            "running_for_s": round(now - st["started_ts"]) if pid and st.get("running") and st.get("started_ts") else None,
+            "wakes_in_s": round(st["next_wake_ts"] - now) if pid and st.get("next_wake_ts") else None,
+            "last_session": _last_session(st), "assignment": assignment(cfg, c), "last_commit": last,
+            "last_board": {k: mine[-1][k] for k in ("section", "at", "text")} if mine else None,
+            "inbox": [m["id"] for m in messages.inbox(msgs, c.name)],
             "state_head": state_file.read_text().splitlines()[:3] if state_file.exists() else [],
+            "health": {
+                "loop_alive": bool(pid), "last_result": st.get("last_result"), "pushing": pushing,
+                "fast_exits_in_a_row": st.get("fast_exits", 0),
+                "limit_exits": st.get("limit_exits", 0), "auth_failures": st.get("auth_failures", 0),
+                "timeouts": st.get("timeouts", 0), "push_failures": st.get("push_failures", 0),
+                "last_push_error": st.get("last_push_error"), "last_push_ok": st.get("last_push_ok"),
+                "unpushed": unpushed(cfg, c),
+            },
         })
+    out["asks"] = messages.open_asks(msgs)
+    out["messages"] = [m for m in msgs if m["kind"] == "tell" and not m["acked"]]
+    out["locks"] = loop.lock_queue(cfg)
     out["claims"] = board_section(cfg, "Claims")
     out["requests"] = board_section(cfg, "Requests")
     out["pings"] = board_section(cfg, "Pings")[-3:]
     return out
 
 
+STATE_COLOR = {"working": "g", "waiting": "g", "sleeping": "g", "stalled": "r", "dead": "r", "paused": "y"}
+
+
+def _health_problems(h: dict, state: str) -> list[str]:
+    bad = []
+    if state in ("stalled", "dead"):
+        bad.append(state)
+    if h["last_result"] in ("auth failed", "usage limit", "runner missing", "timed out"):
+        bad.append(f"last session: {h['last_result']}")
+    if h["fast_exits_in_a_row"] >= 2:
+        bad.append(f"{h['fast_exits_in_a_row']} fast exits in a row")
+    if h["last_push_error"]:
+        bad.append("last push failed")
+    return bad
+
+
 def cmd_status(cfg: Config, a: argparse.Namespace) -> int:
-    d = status_data(cfg)
+    d = status_data(cfg, all_=a.all)
     if a.json:
         print(json.dumps(d, indent=2))
         return 0
-    say(f"{{b}}Conclave {d['name']}{{x}}: {d['goal']}")
+    say(f"{{b}}Conclave {d['name']}{{x}}: {d['goal']}  {{d}}({d['now']}){{x}}")
     for c in d["cardinals"]:
-        if c["pid"]:
-            s = "{g}working{x}" if c.get("running") else "{g}between sessions{x}"
-        else:
-            s = ("{y}paused{x}" if c["paused"] or d["stopped"] else
-                 "{d}loop ended{x}" if c.get("sessions") else "{d}not started{x}")
+        col = STATE_COLOR.get(c["state"], "d")
         model = f" / {c['model']}" if c["model"] else ""
-        extra = f"  session {c.get('sessions', 0)}"
-        if "last_exit" in c:
-            extra += f", last exit {c['last_exit']} after {c['last_duration_s']}s"
-        say(f"  {{b}}{c['name']}{{x}} ({c['runner']}{model}): {s}{extra}")
+        detail = ("" if not c["detail"] else f" {c['detail']}" if c["detail"].startswith("for ") else f", {c['detail']}")
+        say(f"  {{b}}{c['name']}{{x}} ({c['runner']}{model}): {{{col}}}{c['state']}{{x}}{detail}")
+        if c["last_session"]:
+            say(f"    {{d}}last session ({c.get('sessions', 0) - bool(c.get('running'))}): {c['last_session']}{{x}}")
+        if c["assignment"]:
+            say(f"    {{d}}assignment: {c['assignment'][:110]}{{x}}")
         if c["last_commit"]:
             say(f"    {{d}}last commit {c['last_commit'][:110]}{{x}}")
+        if c["last_board"]:
+            lb = c["last_board"]
+            say(f"    {{d}}last post ({lb['section']}, {lb['at'][11:] or '?'}): {lb['text'][:120]}{{x}}")
+        if a.health:
+            h = c["health"]
+            bad = _health_problems(h, c["state"])
+            say(f"    health: {'{r}' + ', '.join(bad) + '{x}' if bad else '{g}ok{x}'}"
+                f"  · loop {'alive' if h['loop_alive'] else 'not running'}"
+                f" · fast exits in a row {h['fast_exits_in_a_row']} · usage-limit exits {h['limit_exits']}"
+                f" · login failures {h['auth_failures']} · time-limit kills {h['timeouts']}"
+                + (f" · failed pushes {h['push_failures']} · last good push {h['last_push_ok'] or 'never'}"
+                   f" · unpushed: {h['unpushed'] or 'nothing'}" if h["pushing"] else " · pushing is off"))
+            if h["last_push_error"]:
+                say(f"    {{r}}push error: {h['last_push_error'][:160]}{{x}}")
+    hidden = sum(retired(cfg, c.name) for c in cfg.cardinals) if not a.all else 0
+    if hidden:
+        say(f"  {{d}}{hidden} retired lane(s) hidden; --all shows them{{x}}")
+    if d["asks"]:
+        say("{b}Waiting on the Pope{x}  {d}(conclave answer <id> \"...\"){x}")
+        for m in d["asks"]:
+            say(f"  #{m['id']} {m['from']} ({m['at']}): {m['text'][:200]}")
+    if d["messages"]:
+        say("{b}Messages not yet acknowledged{x}")
+        for m in d["messages"]:
+            seen = f"delivered in session {m['delivered']}" if m["delivered"] is not None else "not delivered yet"
+            say(f"  #{m['id']} {m['from']} -> {m['to']} ({seen}): {m['text'][:140]}")
+    if d["locks"]:
+        say("{b}Locks{x}")
+        for name, rows in d["locks"].items():
+            parts = [f"{e['who']} {'holds it' if e['state'] == 'holding' else 'waiting'} "
+                     f"{dur(time.time() - e['since_ts'])} ({e['cmd'][:40]})" for e in rows]
+            say(f"  {name}: {'; '.join(parts)}")
     for k in ("claims", "requests", "pings"):
         if d[k]:
             say(f"{{b}}{k.title()}{{x}}")
@@ -423,10 +691,110 @@ def cmd_end(cfg: Config, a: argparse.Namespace) -> int:
         for c in cfg.cardinals:
             if loop.kill(cfg, c.name):
                 say(f"  {c.name}: killed")
+    _watch_stop(cfg)
     _check_pushed(cfg, [c.name for c in cfg.cardinals])
+    hits = scan.scan(cfg)
+    if hits:
+        say(f"{{y}}{len(hits)} possible secret(s) in session logs{{x}} ({len({h[0] for h in hits})} file(s)). "
+            "Before publishing them: {b}conclave logs --scan{x}, then {b}conclave logs --scan --redact{x}.")
     out = write_report(cfg, Path(a.out) if a.out else None)
     say(f"Report: {{b}}{out}{{x}}")
     return 0
+
+
+# ---------------------------------------------------------------- watch (the steward on the box)
+
+def watch_report(cfg: Config) -> tuple[str, str]:
+    """(markdown report, one-line summary)."""
+    d = status_data(cfg)
+    entries = board_entries(cfg)
+    lines = [f"# Conclave {d['name']}: watch report", "", f"Written {d['now']} by `conclave watch`.", "",
+             "## Waiting on the Pope", ""]
+    lines += [f"- #{m['id']} {m['from']} ({m['at']}): {m['text']}  \n  answer with `conclave answer {m['id']} \"...\"`"
+              for m in d["asks"]] or ["Nothing."]
+    lines += ["", "## Lanes", ""]
+    counts: dict[str, int] = {}
+    trouble = []
+    for c in d["cardinals"]:
+        counts[c["state"]] = counts.get(c["state"], 0) + 1
+        bad = _health_problems(c["health"], c["state"])
+        if bad:
+            trouble.append(f"{c['name']} {bad[0]}")
+        res = [e for e in entries if e["from"] == c["name"] and e["section"] == "Results"]
+        claim = [e for e in entries if e["from"] == c["name"] and e["section"] == "Claims"]
+        h = c["health"]
+        lines += [
+            f"### {c['name']}: {c['state']}" + (f" ({c['detail']})" if c["detail"] else ""), "",
+            f"- Last result: {res[-1]['at']} {res[-1]['text'][:400]}" if res else "- Last result: none posted",
+            f"- Doing: {claim[-1]['text'][:300] if claim else c['assignment'] or '(no claim, no assignment)'}",
+            f"- Last session: {c['last_session'] or 'none yet'}",
+            f"- Health: {', '.join(bad) or 'ok'} (fast exits in a row {h['fast_exits_in_a_row']}, usage-limit exits "
+            f"{h['limit_exits']}, login failures {h['auth_failures']}, failed pushes {h['push_failures']}, "
+            f"unpushed: {h['unpushed'] or 'nothing'})", "",
+        ]
+    if d["locks"]:
+        lines += ["## Locks", ""]
+        lines += [f"- {n}: " + "; ".join(f"{e['who']} {e['state']} {dur(time.time() - e['since_ts'])}" for e in rows)
+                  for n, rows in d["locks"].items()]
+    summary = ", ".join(f"{n} {s}" for s, n in sorted(counts.items())) or "no lanes"
+    if trouble:
+        summary += f". Trouble: {'; '.join(trouble)}"
+    if d["asks"]:
+        summary += f". {len(d['asks'])} question(s) waiting for you (`conclave asks`)"
+    return "\n".join(lines) + "\n", summary
+
+
+def _watch_pid(cfg: Config) -> int | None:
+    try:
+        pid = int((cfg.workdir / "run" / "watch.pid").read_text())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def _watch_stop(cfg: Config) -> bool:
+    pid = _watch_pid(cfg)
+    if pid:
+        os.kill(pid, 15)
+    (cfg.workdir / "run" / "watch.pid").unlink(missing_ok=True)
+    return bool(pid)
+
+
+def cmd_watch(cfg: Config, a: argparse.Namespace) -> int:
+    scaffold(cfg)
+    if a.stop:
+        say("watch stopped" if _watch_stop(cfg) else "no watch was running")
+        return 0
+    every = waits.parse_duration(a.every)
+    out = cfg.workdir / "WATCH.md"
+    if a.detach:
+        if _watch_pid(cfg):
+            say(f"a watch is already running (pid {_watch_pid(cfg)}); `conclave watch --stop` first")
+            return 1
+        argv = [sys.executable, "-m", "conclave", "watch", "--every", a.every] + (["--ping"] if a.ping else [])
+        p = subprocess.Popen(argv, cwd=cfg.root, stdin=subprocess.DEVNULL, start_new_session=True,
+                             stdout=open(cfg.workdir / "logs" / "watch.out", "a"), stderr=subprocess.STDOUT,
+                             env=loop.session_env(cfg))
+        say(f"watch started (pid {p.pid}): a report every {dur(every)} in {out}"
+            f"{', pinged to the Pope' if a.ping else ''}. Stop it with `conclave watch --stop`.")
+        return 0
+    if not a.once:
+        (cfg.workdir / "run" / "watch.pid").write_text(str(os.getpid()))
+    try:
+        while True:
+            text, summary = watch_report(cfg)
+            out.write_text(text)
+            if a.ping:
+                notify.ping(cfg, summary, "watch", log=False)
+            if a.once:
+                print(text)
+                return 0
+            say(f"{utcnow()} {summary}")
+            time.sleep(every)
+    finally:
+        if not a.once:
+            (cfg.workdir / "run" / "watch.pid").unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- report
@@ -450,8 +818,9 @@ def write_report(cfg: Config, dest: Path | None) -> Path:
             log = git(wt, "log", f"{cfg.base_branch}..HEAD", "--format=- %h %s", check=False)
             if log:
                 lines += ["**Commits:**", "", log, ""]
+    every = board_entries(cfg, archive=True)
     for sec in ("Pope's decisions", "Results", "Handoffs"):
-        items = board_section(cfg, sec)
+        items = [e["raw"] for e in every if e["section"] == sec]
         if items:
             lines += [f"## {sec}", "", *items, ""]
     rounds = sorted((cfg.workdir / "devils").glob("*.md"))
@@ -473,7 +842,7 @@ def cmd_report(cfg: Config, a: argparse.Namespace) -> int:
     return 0
 
 
-# ---------------------------------------------------------------- devils / ping / lock / logs / dean
+# ---------------------------------------------------------------- devils / ping / board / messages
 
 def cmd_devils(cfg: Config, a: argparse.Namespace) -> int:
     brief = Path(a.file).read_text() if a.file else " ".join(a.brief)
@@ -489,26 +858,159 @@ def cmd_devils(cfg: Config, a: argparse.Namespace) -> int:
 
 
 def cmd_ping(cfg: Config, a: argparse.Namespace) -> int:
-    sender = a.sender or os.environ.get("CONCLAVE_NAME", "dean")
-    say(notify.ping(cfg, " ".join(a.message), sender))
+    say(notify.ping(cfg, " ".join(a.message), whoami(cfg, a.sender)))
     return 0
 
 
 def cmd_board(cfg: Config, a: argparse.Namespace) -> int:
-    sender = os.environ.get("CONCLAVE_NAME", "dean")
-    board_append(cfg, a.section, f"{utcnow()} {sender}: {' '.join(a.text)}")
+    section = None
+    if a.section:
+        section = section_name(a.section)
+        if not section:
+            raise ConfigError(f"no board section {a.section!r}. Sections: {', '.join(BOARD_SECTIONS)} "
+                              "(any case, a prefix such as `req`, or `decisions`)")
+    if a.text:  # post
+        if section == "Pings":
+            raise ConfigError("to ping the Pope use `conclave ping \"...\"` (it also logs under Pings)")
+        who = whoami(cfg, a.sender, "pope" if section == "Pope's decisions" else "dean")
+        board_post(cfg, section, who, " ".join(a.text))
+        return 0
+    # read: every section in time order, or what is new
+    if a.since == "last":
+        entries = board_new(cfg, whoami(cfg, a.sender, "pope"), peek=a.peek)
+    else:
+        entries = board_entries(cfg, archive=bool(a.since))
+        if a.since:
+            t = waits.stamp(waits.parse_time(a.since, past=True))
+            entries = [e for e in entries if e["at"][:16] >= t[:16]]
+    if section:
+        entries = [e for e in entries if e["section"] == section]
+    if a.author:
+        entries = [e for e in entries if e["from"] == a.author]
+    if a.n:
+        entries = entries[-a.n:]
+    if a.json:
+        print(json.dumps([{k: e[k] for k in ("section", "at", "from", "text", "archived")} for e in entries], indent=1))
+        return 0
+    for e in entries:
+        text = e["text"] if not a.width or len(e["text"]) <= a.width else e["text"][:a.width] + " …"
+        print(f"{e['at'] or '(no time)':17} [{e['section']}] {e['from'] or '?'}: {text}")
+    if not entries and a.since:
+        say("{d}nothing new{x}")
     return 0
 
 
+def cmd_wait(cfg: Config, a: argparse.Namespace) -> int:
+    name = my_lane(cfg, a.command)
+    if a.command == "sleep":
+        w = waits.register(cfg, name, until=waits.parse_time(a.duration))
+    else:
+        w = waits.register(
+            cfg, name, files=a.file or [], board=a.board_line, lock_free=a.lock_free, answer=a.answer,
+            until=waits.parse_time(a.until) if a.until else None, max_s=waits.parse_duration(a.max) if a.max else None)
+    print(f"ok: your next session starts when: {waits.describe(w)}. A message for you or a new Pope's decision "
+          f"starts it sooner; it starts at {waits.stamp(w['deadline'])} at the latest. Finish your notes and end "
+          "this session now.")
+    return 0
+
+
+def _recipient(cfg: Config, to: str) -> str:
+    if to not in ["dean", "pope", "all", *[c.name for c in cfg.cardinals]]:
+        raise ConfigError(f"no one called {to!r} (have: {', '.join(c.name for c in cfg.cardinals)}, dean, pope, all)")
+    return to
+
+
+def cmd_tell(cfg: Config, a: argparse.Namespace) -> int:
+    m = messages.add(cfg, "tell", whoami(cfg, a.sender), _recipient(cfg, a.to), " ".join(a.text))
+    say(f"#{m['id']} for {m['to']} from {m['from']}: it is in their next session's opening prompt (a sleeping lane "
+        f"is woken for it) and stays in `conclave status` until they run `conclave ack {m['id']}`.")
+    return 0
+
+
+def cmd_ask(cfg: Config, a: argparse.Namespace) -> int:
+    who = whoami(cfg, a.sender)
+    if a.wait:
+        my_lane(cfg, "ask --wait")
+    m = messages.add(cfg, "ask", who, "pope", " ".join(a.text))
+    how = notify.ping(cfg, f"{who} asks (#{m['id']}): {m['text']}  Answer: conclave answer {m['id']} \"...\"", who, log=False)
+    print(f"question #{m['id']} is in the Pope's queue ({how}). The answer comes in your session prompt.")
+    if a.wait:
+        w = waits.register(cfg, who, answer=m["id"])
+        print(f"Your next session starts when it is answered ({waits.stamp(w['deadline'])} at the latest). "
+              "Finish your notes and end this session now.")
+    else:
+        print(f"Work on something that does not depend on it, or end with `conclave wait --answer {m['id']}`.")
+    return 0
+
+
+def cmd_asks(cfg: Config, a: argparse.Namespace) -> int:
+    items = [m for m in messages.all_(cfg) if m["kind"] == "ask" and (a.all or m["answer"] is None)]
+    if a.json:
+        print(json.dumps(items, indent=1))
+        return 0
+    if not items:
+        say("{d}no open questions{x}")
+    for m in items:
+        say(f"{{b}}#{m['id']}{{x}} {m['from']} ({m['at']}): {m['text']}")
+        if m["answer"] is not None:
+            say(f"    {{d}}{m['answered_by']} ({m['answered_at']}): {m['answer']}{{x}}")
+    return 0
+
+
+def cmd_answer(cfg: Config, a: argparse.Namespace) -> int:
+    m = messages.answer(cfg, a.id, " ".join(a.text), whoami(cfg, a.sender, "pope"))
+    say(f"#{m['id']} answered: {m['from']} gets it at its next session start (a waiting lane is woken now).")
+    return 0
+
+
+def cmd_ack(cfg: Config, a: argparse.Namespace) -> int:
+    for i in a.ids:
+        messages.ack(cfg, i)
+    return 0
+
+
+# ---------------------------------------------------------------- lock / logs / dean
+
 def cmd_lock(cfg: Config, a: argparse.Namespace) -> int:
-    cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
-    if not cmd:
-        say("usage: conclave lock <name> -- <command...>")
+    if not a.cmd:
+        say("usage: conclave lock <name> [--timeout MIN] [--log-dir DIR] [--on-acquire CMD] [--detach] -- <command...>")
         return 2
-    return loop.with_lock(cfg, a.name, cmd)
+    timeout = a.timeout if a.timeout is not None else cfg.limits.max_command_min
+    log = Path(a.log_file) if a.log_file else None
+    log_dir = a.log_dir or (str(cfg.workdir / "logs" / "locks") if a.detach else None)
+    if not log and log_dir:
+        who = os.environ.get("CONCLAVE_NAME") or "operator"
+        log = Path(log_dir).expanduser().resolve() / f"{a.name}-{time.strftime('%m%dT%H%M%S', time.gmtime())}-{who}.log"
+    if a.detach:  # the job outlives the session that queued it; pair with `conclave wait --file/--lock-free`
+        argv = [sys.executable, "-m", "conclave", "lock", a.name, "--log-file", str(log), "--timeout", str(timeout)]
+        argv += (["--on-acquire", a.on_acquire] if a.on_acquire else []) + (["--accept-guard"] if a.accept_guard else [])
+        log.parent.mkdir(parents=True, exist_ok=True)
+        p = subprocess.Popen([*argv, "--", *a.cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=open(log, "ab"), start_new_session=True)
+        print(f"queued for lock {a.name} (pid {p.pid}); it runs when the lock is free, even after this session ends.\n"
+              f"log: {log}\nTo sleep until it is done: conclave wait --lock-free {a.name}")
+        return 0
+    return loop.with_lock(cfg, a.name, a.cmd, timeout_min=timeout, log_file=log, on_acquire=a.on_acquire,
+                          accept_guard=a.accept_guard)
 
 
 def cmd_logs(cfg: Config, a: argparse.Namespace) -> int:
+    if a.scan or a.redact:
+        hits = scan.scan(cfg, redact=a.redact)
+        for f, n, what in hits:
+            say(f"  {f.relative_to(cfg.root)}:{n}  {what}")
+        if not hits:
+            say("{g}No secrets found in .conclave/logs.{x} Checked for the values in the env file and the "
+                "configured keys (whole and in part) and for common token shapes.")
+        elif a.redact:
+            say(f"{{g}}Redacted {len(hits)} place(s).{{x}} A leaked key is still leaked: rotate it.")
+        else:
+            say(f"{{y}}{len(hits)} place(s).{{x}} `conclave logs --scan --redact` replaces them in the files. "
+                "Rotate any key that was printed.")
+        return 1 if hits and not a.redact else 0
+    if not a.name:
+        say("usage: conclave logs <name> [-n N]   or   conclave logs --scan [--redact]")
+        return 2
     logs = sorted((cfg.workdir / "logs").glob(f"{a.name}-*.log"), key=lambda p: p.stat().st_mtime)
     if not logs:
         say(f"no session logs for {a.name} yet")
@@ -536,6 +1038,7 @@ def cmd_dean(cfg: Config, a: argparse.Namespace) -> int:
         argv += ["--model" if r != "codex" else "-m", cfg.dean.model]
     from conclave.providers import provider_env
     os.environ.update(provider_env(cfg.provider_for(cfg.dean)))
+    os.environ.update(CONCLAVE_NAME="dean", CONCLAVE_ROLE="dean", CONCLAVE_SESSION="dean")
     os.chdir(cfg.root)
     os.execvp(argv[0], [*argv, prompt])
 
@@ -557,6 +1060,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"conclave {__version__}")
     s = p.add_subparsers(dest="command", required=True)
 
+    def as_(x: argparse.ArgumentParser) -> None:
+        x.add_argument("--as", dest="sender", metavar="NAME",
+                       help="who this is from: pope, dean (a Cardinal's name only works inside its own session)")
+
     i = s.add_parser("init", help="set up conclave.toml and .conclave/ in this repo (wizard)")
     i.add_argument("--yes", "-y", action="store_true", help="accept defaults, no questions")
     i.add_argument("--force", action="store_true")
@@ -571,14 +1078,29 @@ def parser() -> argparse.ArgumentParser:
     d = s.add_parser("doctor", help="check runners, keys and git")
     d.add_argument("--ping", action="store_true", help="make one tiny call to each Devil's provider")
 
-    for name, hlp in (("start", "start (or resume) Cardinal loops"), ("resume", "same as start")):
+    for name, hlp in (("start", "start (or resume) Cardinal loops; wakes a sleeping one"), ("resume", "same as start")):
         x = s.add_parser(name, help=hlp)
         x.add_argument("names", nargs="*")
     x = s.add_parser("pause", help="stop Cardinals after their current session")
     x.add_argument("names", nargs="*")
     x.add_argument("--now", action="store_true", help="kill the running session too")
-    x = s.add_parser("status", help="who is doing what")
+    x = s.add_parser("retire", help="stop a Cardinal for good and hide it from status (start brings it back)")
+    x.add_argument("names", nargs="+")
+    x.add_argument("--now", action="store_true", help="kill the running session too")
+    x = s.add_parser("assign", help="give a Cardinal a new brief: replaces its lane file, archives the old one")
+    x.add_argument("name")
+    x.add_argument("file", help="the brief (markdown), or - for stdin")
+    as_(x)
+    x = s.add_parser("status", help="who is doing what, what is waiting on the Pope")
     x.add_argument("--json", action="store_true")
+    x.add_argument("--health", action="store_true", help="per lane: failed pushes, limit exits, fast exits, unpushed work")
+    x.add_argument("--all", action="store_true", help="include retired lanes")
+    x = s.add_parser("watch", help="write a report to .conclave/WATCH.md on a schedule (the steward on the box)")
+    x.add_argument("--every", default="1h", help="how often, e.g. 30m, 1h (default 1h)")
+    x.add_argument("--ping", action="store_true", help="also send each report's one-line summary to the Pope")
+    x.add_argument("--once", action="store_true", help="write one report, print it, and exit")
+    x.add_argument("--detach", action="store_true", help="keep running in the background")
+    x.add_argument("--stop", action="store_true", help="stop the background watch")
     x = s.add_parser("end", help="stop everything, check pushes, write the report")
     x.add_argument("--now", action="store_true")
     x.add_argument("--out", help="also write the report here (a file, or a folder such as your Obsidian vault)")
@@ -591,16 +1113,61 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--print", action="store_true")
     x = s.add_parser("ping", help="notify the Pope (wins, decisions, done)")
     x.add_argument("message", nargs="+")
-    x.add_argument("--from", dest="sender")
-    x = s.add_parser("board", help="append a line to a COORD.md section")
-    x.add_argument("section", choices=["Claims", "Results", "Handoffs", "Requests", "Pope's decisions"])
+    x.add_argument("--from", "--as", dest="sender")
+    x = s.add_parser("board", help="post a line to a COORD.md section, or read the board in time order",
+                     description="Post: conclave board <section> \"<text>\".  Read: conclave board [section] "
+                                 "[--since last|2h|09:30|<ISO time>] [--from NAME]. Sections: Decisions (Pope's "
+                                 "decisions), Claims, Results, Handoffs, Requests, Pings; any case or prefix.")
+    x.add_argument("section", nargs="?")
+    x.add_argument("text", nargs="*")
+    x.add_argument("--since", metavar="WHEN", help="`last` = since this reader last asked; or 2h, 09:30 (UTC), an ISO time")
+    x.add_argument("--from", dest="author", metavar="NAME", help="only posts by this author")
+    x.add_argument("--peek", action="store_true", help="with --since last: do not mark what is shown as read")
+    x.add_argument("-n", type=int, default=0, help="only the newest N")
+    x.add_argument("--width", type=int, default=0, help="cut each post to this many characters")
+    x.add_argument("--json", action="store_true")
+    as_(x)
+    x = s.add_parser("wait", help="(Cardinals) sleep until something holds, instead of waking to poll for it")
+    x.add_argument("--file", action="append", metavar="PATH", help="this file exists (repeatable)")
+    x.add_argument("--board-line", metavar="REGEX", help="someone else posts a board line matching this, from now on")
+    x.add_argument("--lock-free", metavar="NAME", help="nobody holds this lock")
+    x.add_argument("--until", metavar="WHEN", help="45m, 2h, or HH:MM (UTC)")
+    x.add_argument("--answer", type=int, metavar="ID", help="the Pope answered this question")
+    x.add_argument("--max", metavar="DURATION", help="wake anyway after this long (default and cap: loop.max_wait_min)")
+    x = s.add_parser("sleep", help="(Cardinals) start the next session after this long, e.g. conclave sleep 45m")
+    x.add_argument("duration")
+    x = s.add_parser("tell", help="send one lane (or dean, pope, all) a direct message")
+    x.add_argument("to")
     x.add_argument("text", nargs="+")
+    as_(x)
+    x = s.add_parser("ask", help="put a question in the Pope's queue (and notify them)")
+    x.add_argument("text", nargs="+")
+    x.add_argument("--wait", action="store_true", help="(Cardinals) sleep until it is answered")
+    as_(x)
+    x = s.add_parser("asks", help="questions waiting on the Pope")
+    x.add_argument("--all", action="store_true", help="answered ones too")
+    x.add_argument("--json", action="store_true")
+    x = s.add_parser("answer", help="answer a question: conclave answer <id> \"...\"")
+    x.add_argument("id", type=int)
+    x.add_argument("text", nargs="+")
+    as_(x)
+    x = s.add_parser("ack", help="mark messages as read and acted on")
+    x.add_argument("ids", type=int, nargs="+")
     x = s.add_parser("lock", help="run a command holding a shared lock, e.g. conclave lock gpu -- python bench.py")
     x.add_argument("name")
-    x.add_argument("cmd", nargs=argparse.REMAINDER)
-    x = s.add_parser("logs", help="tail a Cardinal's latest session log")
-    x.add_argument("name")
+    x.add_argument("--timeout", type=float, metavar="MIN", help="stop the job after this long (default: limits.max_command_min)")
+    x.add_argument("--log-dir", help="also write the job's output to a log file here")
+    x.add_argument("--log-file", help=argparse.SUPPRESS)
+    x.add_argument("--on-acquire", metavar="CMD", help="shell command to run first once the lock is held (e.g. clean up "
+                                                       "what the previous holder left)")
+    x.add_argument("--detach", action="store_true", help="queue the job and return; it runs even if the caller dies")
+    x.add_argument("--accept-guard", action="store_true", help="the [compute] guard output changed on purpose: accept it")
+    x.add_argument("cmd", nargs="*")
+    x = s.add_parser("logs", help="tail a Cardinal's latest session log; --scan checks all logs for secrets")
+    x.add_argument("name", nargs="?")
     x.add_argument("-n", type=int, default=40)
+    x.add_argument("--scan", action="store_true", help="look for keys and tokens in every session log")
+    x.add_argument("--redact", action="store_true", help="with --scan: replace what is found, in place")
     x = s.add_parser("loop", help=argparse.SUPPRESS)
     x.add_argument("name")
     x.add_argument("--once", action="store_true")
@@ -611,13 +1178,21 @@ def parser() -> argparse.ArgumentParser:
 HANDLERS = {
     "doctor": cmd_doctor, "start": cmd_start, "resume": cmd_start, "pause": cmd_pause, "status": cmd_status,
     "end": cmd_end, "report": cmd_report, "devils": cmd_devils, "ping": cmd_ping, "board": cmd_board,
-    "lock": cmd_lock, "logs": cmd_logs, "loop": cmd_loop, "dean": cmd_dean,
+    "lock": cmd_lock, "logs": cmd_logs, "loop": cmd_loop, "dean": cmd_dean, "retire": cmd_retire,
+    "assign": cmd_assign, "watch": cmd_watch, "wait": cmd_wait, "sleep": cmd_wait, "tell": cmd_tell,
+    "ask": cmd_ask, "asks": cmd_asks, "answer": cmd_answer, "ack": cmd_ack,
 }
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    a = parser().parse_args(argv)
+    head, job = argv, []
+    if argv[:1] == ["lock"] and "--" in argv:  # everything after -- is the job, flags and all
+        k = argv.index("--")
+        head, job = argv[:k], argv[k + 1:]
+    a = parser().parse_args(head)
+    if job:
+        a.cmd = job
     try:
         if a.command == "init":
             return cmd_init(a)
@@ -626,9 +1201,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load(find_root())
         if cfg.compute.backend == "remote" and a.command not in LOCAL_ONLY and not os.environ.get("CONCLAVE_LOCAL"):
             return forward_remote(cfg, argv)
+        os.environ.update(cfg.file_env())  # the project's env file applies to every command, sourced or not
         return HANDLERS[a.command](cfg, a) or 0
     except ConfigError as e:
-        say(f"{{r}}config:{{x}} {e}")
+        say(f"{{r}}conclave:{{x}} {e}")
         return 2
     except KeyboardInterrupt:
         return 130

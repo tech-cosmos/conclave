@@ -49,8 +49,9 @@ logins only they can do.
 terminal makes a throwaway repo, runs one short Cardinal session (about a minute, a few cents) and prints
 before/after. Relay those numbers and the folder path; offer to delete the folder after.
 
-**"How's the Conclave?"**: `conclave status`, read each `.conclave/worktrees/<name>/STATE-<name>.md`
-and new COORD.md lines; answer in ≤5 lines with real numbers (best result vs baseline, per lane).
+**"How's the Conclave?"**: `conclave status --health`, `conclave board --since last --as dean` (only what
+is new, in time order), and each `.conclave/worktrees/<name>/STATE-<name>.md`; answer in ≤5 lines with real
+numbers (best result vs baseline, per lane). Say what is waiting on them (`conclave asks`).
 
 **"Call the Devils"** (or the team has stalled for 2-3 sessions): write a brief with *real numbers
 copied from the STATE files* (what was tried, what died and why, the current bottleneck), save it to a
@@ -65,17 +66,27 @@ every branch is pushed, then give a short summary and the report path.
 
 - **Verify every claimed win yourself**: re-run the measurement on the Cardinal's branch
   (`.conclave/worktrees/<name>`). Then merge it into the base branch or post it under Handoffs.
-- Answer `Requests` in COORD.md. Add decisions under "Pope's decisions" only when the Pope made them.
-- An idle or finished Cardinal gets **paused** (`conclave pause <name>`), never handed busywork.
-  Re-lane it if there's real work elsewhere, then `conclave start <name>`.
-- Sessions exiting in seconds = expired login or usage limit: `conclave logs <name>`. The loop backs off.
+- Answer `Requests` in COORD.md. Add decisions under "Pope's decisions" only when the Pope made them
+  (`conclave board decisions "..."`). Sign your own posts: `conclave board results "..." --as dean`. The
+  CLI adds time and author, so never write them in the text.
+- Steer one lane with `conclave tell <name> "..."`: it reaches only that lane, at its next session start.
+- New work for a lane: `conclave assign <name> brief.md` replaces its brief and archives the old one.
+  Never append "this outranks the text above" to a lane file.
+- An idle Cardinal gets **paused** (`conclave pause <name>`), never handed busywork; one that is done for
+  good gets `conclave retire <name>`. A lane that waits on a long job should end its session with
+  `conclave wait ...`; many fast exits in `status --health` mean it is polling instead.
+- `status` says `stalled` or `dead` when a loop stopped moving: `conclave start <name>` restarts or wakes it.
+  `auth failed` or `usage limit` name why sessions exit in seconds; the loop backs off, longer each time.
+- A decision only the Pope can make: `conclave ask "..." --as dean` (it notifies them). They reply with
+  `conclave answer <id> "..."`. If the Pope will be away: `conclave watch --every 1h --ping --detach`.
 - Several Cardinals on one GPU: lanes must time things inside `conclave lock gpu -- <cmd>`.
+- Session logs may be published: `conclave logs --scan` before handing them over.
 
 ## Ask the Pope first, always
 
 Rule changes; deleting/withdrawing anything; anything public (posts, emails, releases, PRs to other
-repos); new logins or credentials; spending past the budget. Ping them (`conclave ping "<one line>"`)
-only for a verified win, a decision only they can make, or done.
+repos); new logins or credentials; spending past the budget. Ask with `conclave ask`. Ping them
+(`conclave ping "<one line>"`) only for a verified win or done.
 
 ## Files
 
@@ -86,6 +97,8 @@ conclave.toml              roles → runners/models/providers, compute, loop set
 .conclave/COORD.md         shared board: Pope's decisions, Claims, Results, Handoffs, Requests, Pings
 .conclave/lanes/<n>.md     each Cardinal's lane
 .conclave/worktrees/<n>/   each Cardinal's checkout (branch conclave/<n>), with STATE-<n>.md, NOTES-<n>.md
+.conclave/env              optional: the team's keys (KEY=value, chmod 600), read by every command and loop
+.conclave/WATCH.md         the latest `conclave watch` report
 .conclave/devils/          one file per Devils round
 .conclave/logs/            loop and session logs
 ```

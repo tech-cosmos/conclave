@@ -4,19 +4,25 @@
   CONCLAVE.md          rules every Cardinal reads first (generated from conclave.toml, then yours to edit)
   DEAN.md              the Dean's playbook
   COORD.md             the shared board: Pope's decisions, claims, results, handoffs, requests
-  lanes/<name>.md      one brief per Cardinal
+  board-archive/       older board lines, one file per day; board-notes/ holds posts too long for one line
+  messages.json        direct messages (`tell`) and questions for the Pope (`ask` / `answer`)
+  lanes/<name>.md      one brief per Cardinal (lanes/archive/ keeps replaced ones)
   worktrees/<name>/    each Cardinal's checkout, on branch conclave/<name>
   devils/              one file per Devils round
   logs/                session logs
-  run/                 pid files
+  run/                 pid files, loop state, waits, lock queues
   STOP, STOP-<name>    stop flags (a running session finishes its cycle, then the loop exits)
 """
 
 from __future__ import annotations
 
 import fcntl
+import hashlib
+import json
 import os
+import re
 import subprocess
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from importlib import resources
@@ -82,6 +88,19 @@ def cardinal_table(cfg: Config) -> str:
     return "\n".join(rows)
 
 
+def limits_text(cfg: Config) -> str:
+    lm, rows = cfg.limits, []
+    if lm.max_command_min:
+        rows.append(f"- Any single command on this box is cut off after {lm.max_command_min} minutes: split longer "
+                    "jobs, or detach them and wait. `conclave lock` stops a job at that limit by default.")
+    if lm.idle_timeout_min:
+        rows.append(f"- An idle sandbox is deleted after {lm.idle_timeout_min} minutes: copy results off it before "
+                    "you stop using it.")
+    if lm.notes:
+        rows.append(f"- {lm.notes}")
+    return "\n".join(rows)
+
+
 def scaffold(cfg: Config, overwrite: bool = False) -> list[Path]:
     """Writes the shared files that don't exist yet. Returns what it wrote."""
     w = cfg.workdir
@@ -91,7 +110,8 @@ def scaffold(cfg: Config, overwrite: bool = False) -> list[Path]:
         name=cfg.name, goal=cfg.goal or "(set goal in conclave.toml)", done_when=cfg.done_when or "(not set)",
         budget=cfg.budget or "(not set)", rules=bullet(cfg.rules), approve=bullet(cfg.pope.approve),
         cardinals=cardinal_table(cfg), root=str(cfg.root), workdir=str(w), base_branch=cfg.base_branch,
-        locks=", ".join(cfg.compute.locks) or "(none)", date=utcnow(),
+        locks=", ".join(cfg.compute.locks) or "(none)", date=utcnow(), max_line=str(cfg.board.max_line or 2000),
+        limits=limits_text(cfg),
     )
     wrote = []
 
@@ -151,21 +171,55 @@ def unpushed(cfg: Config, m: Member) -> str | None:
 
 # ---------- the shared board (COORD.md) ----------
 
+STAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?Z"
+LINE_RE = re.compile(rf"^- ({STAMP}) ([^\s:]+): ?(.*)$")  # what the CLI writes: - <time> <who>: <text>
+HAND_RE = re.compile(rf"^- ([^\s:]+) ({STAMP}): ?(.*)$")  # what agents write by hand: - <who> <time>: <text>
+NO_ROTATE = {"Pope's decisions", "Claims"}  # read in full / deleted by their owners
+ALIASES = {"decisions": "Pope's decisions", "pope": "Pope's decisions", "popes": "Pope's decisions"}
+
+
+def section_name(s: str) -> str | None:
+    """Accepts the exact name, any case, a prefix (`req`), or an alias (`decisions`)."""
+    k = s.strip().lower().replace("’", "'")
+    for sec in BOARD_SECTIONS:
+        if k == sec.lower():
+            return sec
+    if k in ALIASES:
+        return ALIASES[k]
+    hits = [sec for sec in BOARD_SECTIONS if sec.lower().startswith(k)] if k else []
+    return hits[0] if len(hits) == 1 else None
+
+
 def board_path(cfg: Config) -> Path:
     return cfg.workdir / "COORD.md"
 
 
 @contextmanager
-def _board_lock(cfg: Config):
+def board_lock(cfg: Config):
     cfg.workdir.mkdir(parents=True, exist_ok=True)
     with open(cfg.workdir / ".coord.lock", "w") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         yield
 
 
+def board_post(cfg: Config, section: str, sender: str, text: str) -> str:
+    """Stamps and appends one post. The CLI is the only source of time and author. Returns the line."""
+    text = " ".join(text.split())
+    cap = cfg.board.max_line
+    if cap and len(text) > cap:
+        notes = cfg.workdir / "board-notes"
+        notes.mkdir(parents=True, exist_ok=True)
+        full = notes / f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{sender}-{os.getpid()}.md"
+        full.write_text(text + "\n")
+        text = f"{text[:cap].rstrip()} … (cut; full text: {full})"
+    line = f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {sender}: {text}"  # seconds: real order
+    board_append(cfg, section, line)
+    return line
+
+
 def board_append(cfg: Config, section: str, line: str) -> None:
     """Appends one line under '## <section>' (creating the section if missing). Safe across processes."""
-    with _board_lock(cfg):
+    with board_lock(cfg):
         _board_append(cfg, section, line)
 
 
@@ -188,9 +242,30 @@ def _board_append(cfg: Config, section: str, line: str) -> None:
     while j > i + 1 and not lines[j - 1].strip():
         j -= 1
     lines.insert(j, f"- {line}")
+    keep = cfg.board.keep
+    if keep and section not in NO_ROTATE:
+        mine = [k for k in range(i + 1, j + 1) if lines[k].startswith("- ")]
+        if len(mine) > keep + max(10, keep // 4):  # rotate in batches, not on every post
+            old = mine[:len(mine) - keep]
+            _archive(cfg, section, [lines[k] for k in old])
+            gone = set(old)
+            lines = [ln for k, ln in enumerate(lines) if k not in gone]
     tmp = p.with_suffix(".tmp")
     tmp.write_text("\n".join(lines) + "\n")
     os.replace(tmp, p)  # atomic: readers never see a half-written board
+
+
+def _archive(cfg: Config, section: str, raws: list[str]) -> None:
+    """Moves old lines to board-archive/<day>.md as '- [Section] <rest>'."""
+    d = cfg.workdir / "board-archive"
+    d.mkdir(parents=True, exist_ok=True)
+    by_day: dict[str, list[str]] = {}
+    for raw in raws:
+        m = re.search(STAMP, raw[:80])
+        by_day.setdefault(m.group(0)[:10] if m else utcnow()[:10], []).append(f"- [{section}] {raw[2:]}")
+    for day, rows in by_day.items():
+        with open(d / f"{day}.md", "a") as f:
+            f.write("\n".join(rows) + "\n")
 
 
 def board_section(cfg: Config, section: str) -> list[str]:
@@ -205,3 +280,57 @@ def board_section(cfg: Config, section: str) -> list[str]:
         if inside and ln.strip():
             out.append(ln)
     return out
+
+
+def _entry(section: str, raw: str, archived: bool = False) -> dict:
+    at = who = ""
+    text = raw[2:]
+    m = LINE_RE.match(raw)
+    if m:
+        at, who, text = m.groups()
+    elif m := HAND_RE.match(raw):
+        who, at, text = m.groups()
+    return {"section": section, "at": at, "from": who, "text": text, "raw": raw, "archived": archived,
+            "id": hashlib.sha1(f"{section}\0{raw}".encode()).hexdigest()[:12]}
+
+
+def board_entries(cfg: Config, archive: bool = False) -> list[dict]:
+    """Every post as {section, at, from, text, raw, id}, oldest first across all sections."""
+    out: list[dict] = []
+    if archive:
+        for f in sorted((cfg.workdir / "board-archive").glob("*.md")):
+            for ln in f.read_text().splitlines():
+                m = re.match(r"^- \[([^\]]+)\] (.*)$", ln)
+                if m:
+                    out.append(_entry(m.group(1), "- " + m.group(2), archived=True))
+    p = board_path(cfg)
+    section = ""
+    for ln in (p.read_text().splitlines() if p.exists() else []):
+        if ln.startswith("## "):
+            section = ln[3:].strip()
+        elif section and ln.startswith("- "):
+            out.append(_entry(section, ln))
+    last: dict[str, str] = {}
+    for e in out:  # a line with no time of its own sorts right after the line above it in its section
+        e["_k"] = (e["at"][:-1] + (":00" if len(e["at"]) == 17 else "")) or last.get(e["section"], "")
+        last[e["section"]] = e["_k"]
+    out.sort(key=lambda e: e.pop("_k"))  # stable: posts with the same time keep file order
+    return out
+
+
+def board_new(cfg: Config, reader: str, peek: bool = False) -> list[dict]:
+    """What `reader` has not seen yet (`--since last`). Remembers by line, so same-minute posts are never missed."""
+    cur = cfg.workdir / "run" / f"seen-{reader}.json"
+    try:
+        seen = json.loads(cur.read_text())
+    except (OSError, ValueError):
+        seen = {"at": 0, "ids": []}
+    known = set(seen["ids"])
+    arch = cfg.workdir / "board-archive"
+    rotated = any(f.stat().st_mtime >= seen["at"] for f in arch.glob("*.md")) if arch.exists() else False
+    entries = board_entries(cfg, archive=rotated)
+    new = [e for e in entries if e["id"] not in known]
+    if not peek:
+        cur.parent.mkdir(parents=True, exist_ok=True)
+        cur.write_text(json.dumps({"at": time.time(), "ids": [e["id"] for e in entries if not e["archived"]]}))
+    return new
