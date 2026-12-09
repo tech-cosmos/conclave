@@ -6,12 +6,14 @@
   COORD.md             the shared board: Pope's decisions, claims, results, handoffs, requests
   board-archive/       older board lines, one file per day; board-notes/ holds posts too long for one line
   messages.json        direct messages (`tell`) and questions for the Pope (`ask` / `answer`)
+  spend.jsonl          what each finished session cost, one line each (see spend.py)
   lanes/<name>.md      one brief per Cardinal (lanes/archive/ keeps replaced ones)
   worktrees/<name>/    each Cardinal's checkout, on branch conclave/<name>
   devils/              one file per Devils round
   logs/                session logs
   run/                 pid files, loop state, waits, lock queues
-  STOP, STOP-<name>    stop flags (a running session finishes its cycle, then the loop exits)
+  STOP, STOP-<name>    stop flags (a running session finishes its cycle, then the loop exits); one set by a
+                       reached budget holds the reason
 """
 
 from __future__ import annotations

@@ -53,6 +53,10 @@ Every check-in (or when the Pope asks "How's the Conclave?"):
   given busywork. One that is finished for good: `conclave retire <name>`.
 - A lane that waits on a long job should say so with `conclave wait` (see CONCLAVE.md). Many "fast exit"
   sessions in `status --health` mean it is polling instead: tell it to wait.
+- Money: `conclave status` shows each lane's spend and the team's total against the budget (`unknown` means
+  that runner does not report it, not that it was free). A budget that is reached pauses the lane, or every
+  lane, by itself: `status` says `paused, budget: ...` and the Pope is told. Raising `budget_usd` or
+  `budget_tokens` in conclave.toml is the Pope's decision: ask, and after their yes edit it and `conclave start`.
 - Stuck (no gain in 2-3 sessions across lanes)? **Call the Devils**: write a brief with real numbers
   from the STATE files (never from memory) and run `conclave devils -f brief.md`. Read the answers,
   keep the ideas that survive a cheap test, and put them into lane files.

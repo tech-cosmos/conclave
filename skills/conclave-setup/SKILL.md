@@ -135,13 +135,47 @@ On the box:
 - Loops and the watch do not restart by themselves after a box reboot: run `conclave start` (and the
   watch) from the box's own startup, e.g. a systemd user unit or `@reboot` cron line.
 
+## 5. Budgets
+
+After every Cardinal session the loop records what it cost (`.conclave/spend.jsonl`); `conclave status` shows
+each lane's spend and the team's total against the budget.
+
+```toml
+[conclave]
+budget = "2 days, $40 of API calls"   # the Pope's words; if it holds exactly one dollar amount, that is enforced
+budget_usd = 40          # optional: the enforced number itself (wins over the text; 0 = never pause for money)
+budget_tokens = 0        # optional: a team limit in tokens (0 = none)
+budget_warn_at = 0.8     # the Pope is warned once at this fraction of any budget (0 = no warning)
+
+[[cardinals]]
+name = "core"
+budget_usd = 15          # optional, per Cardinal: this lane alone is paused at $15
+budget_tokens = 3000000  # optional, per Cardinal: the same in tokens
+```
+
+- At a limit the running session finishes and no new one starts: for that lane (its own budget) or for every
+  lane (the team's). A line goes on the board under Pings, the Pope is notified through `[pope] notify`, and
+  `conclave status` says `paused, budget: ...`. `conclave start` refuses the lane until the number is raised.
+- **Raising a budget is the Pope's decision.** Ask them (`conclave ask`), edit `conclave.toml`, then
+  `conclave start [name]`. Running loops read the new numbers at their next session.
+- What can be enforced depends on the runner: `claude` reports USD (and tokens), so `budget_usd` works;
+  `codex` reports tokens only, so give Codex lanes a `budget_tokens`; `gemini`, `opencode`, `aider` and
+  `custom` report nothing Conclave reads, so their sessions show as `unknown` and no budget stops them.
+  `conclave doctor` names the lanes a budget cannot see. For those, and as the hard stop for all, set a
+  spending limit with the provider.
+- The USD figure is Claude Code's own (`total_cost_usd`, list prices): on a subscription login it is what the
+  API would have charged; with a non-Anthropic `provider` it may differ from that provider's bill.
+- Token counts are not comparable across runners (Claude Code's include cache reads), so use `budget_tokens`
+  per Cardinal rather than for a mixed team.
+
 Tuning, all optional: `[loop] max_backoff_s` (cap for the growing back-off, default 3600), `max_wait_min`
 (longest `conclave wait`, default 360); `[board] keep` (live lines per section, default 200) and `max_line`
 (default 600).
 
-## 5. Check it
+## 6. Check it
 
-`conclave doctor --ping` must show no `!!`. Typical fixes: export the missing key; install or log in to
+`conclave doctor --ping` must show no `!!` (lines marked `--` are notes: which budget is enforced, which lanes
+it cannot see). Typical fixes: export the missing key; install or log in to
 the CLI; add a git remote (or `loop.push = false`); give the Conclave a real goal.
 Smoke test: set `[loop] max_sessions = 1`, `conclave start`, watch `conclave status` and
 `conclave logs <name>`, then set it back to 0.

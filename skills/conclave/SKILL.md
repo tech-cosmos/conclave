@@ -77,6 +77,11 @@ every branch is pushed, then give a short summary and the report path.
   `conclave wait ...`; many fast exits in `status --health` mean it is polling instead.
 - `status` says `stalled` or `dead` when a loop stopped moving: `conclave start <name>` restarts or wakes it.
   `auth failed` or `usage limit` name why sessions exit in seconds; the loop backs off, longer each time.
+- Money: `status` shows each lane's spend and the team's total against the budget (`unknown` means that
+  runner does not report it, not that it was free). At 80% the Pope gets a warning; at the limit the loop
+  pauses the lane (or every lane, for the team budget) and `status` says `paused, budget: ...`. Never raise
+  `budget_usd` / `budget_tokens` in `conclave.toml` yourself: ask the Pope, and only after their yes edit it
+  and run `conclave start [name]`. Use the pause to report what the money bought.
 - A decision only the Pope can make: `conclave ask "..." --as dean` (it notifies them). They reply with
   `conclave answer <id> "..."`. If the Pope will be away: `conclave watch --every 1h --ping --detach`.
 - Several Cardinals on one GPU: lanes must time things inside `conclave lock gpu -- <cmd>`.
@@ -97,6 +102,7 @@ conclave.toml              roles → runners/models/providers, compute, loop set
 .conclave/COORD.md         shared board: Pope's decisions, Claims, Results, Handoffs, Requests, Pings
 .conclave/lanes/<n>.md     each Cardinal's lane
 .conclave/worktrees/<n>/   each Cardinal's checkout (branch conclave/<n>), with STATE-<n>.md, NOTES-<n>.md
+.conclave/spend.jsonl      what each finished session cost (summed by `conclave status`)
 .conclave/env              optional: the team's keys (KEY=value, chmod 600), read by every command and loop
 .conclave/WATCH.md         the latest `conclave watch` report
 .conclave/devils/          one file per Devils round

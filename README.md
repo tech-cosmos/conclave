@@ -178,6 +178,7 @@ conclave.toml              every role → runner / model / provider; compute; lo
   COORD.md                 the shared board: Pope's decisions · Claims · Results · Handoffs · Requests · Pings
   board-archive/<day>.md   older board lines (COORD.md keeps the newest 200 per section)
   messages.json            direct messages and questions for the Pope (`tell`, `ask`, `answer`)
+  spend.jsonl              what every finished session cost, one line each (the totals in `status` are summed from it)
   env                      optional: the team's keys (KEY=value, chmod 600); every command and loop reads it
   lanes/<name>.md          one brief per Cardinal (`conclave assign` replaces it and archives the old one)
   WATCH.md                 the latest `conclave watch` report
@@ -197,6 +198,9 @@ What's built in, so you don't have to ask:
 - **An idle Cardinal gets paused**, not handed busywork.
 - **Back-off.** A session that dies in seconds without a commit (expired login, usage limit, outage)
   backs off instead of burning the budget, longer each time; `status` says which it was.
+- **Spend is counted, and a budget pauses the team.** After every session the loop records what it cost.
+  At 80% of a budget you are warned; at the limit no new session starts and you are told
+  ([Budgets](#budgets)).
 - **Waiting costs nothing.** A Cardinal that depends on a long job ends its session with
   `conclave wait --file results.json` (or a board line, a free lock, a time, an answer) and its loop
   sleeps until that holds, instead of waking every 15 minutes to look.
@@ -212,9 +216,9 @@ What's built in, so you don't have to ask:
 |---|---|
 | `conclave demo [dir]` | Try it: a throwaway repo with a slow script, the wizard pre-filled, one short Cardinal session, before/after numbers. |
 | `conclave init` | Wizard: writes `conclave.toml` and `.conclave/`. Detects installed CLIs and API keys. `--yes` for no questions. |
-| `conclave doctor [--ping]` | Checks git, runners and keys; `--ping` makes one tiny call per Devil provider. |
-| `conclave start [names]` / `resume` | Start (or restart) Cardinal loops in the background, in the project's own environment; says whether the first session really began. Wakes a sleeping lane. |
-| `conclave status [--health] [--all] [--json]` | Per lane: working / waiting (for what) / sleeping (until when) / stalled / dead, last session, assignment, last post. Then questions for the Pope, unread messages, lock queues. `--health` adds failed pushes, limit exits, fast exits, unpushed work. |
+| `conclave doctor [--ping]` | Checks git, runners and keys, and says which budget is enforced and which lanes it cannot see; `--ping` makes one tiny call per Devil provider. |
+| `conclave start [names]` / `resume` | Start (or restart) Cardinal loops in the background, in the project's own environment; says whether the first session really began. Wakes a sleeping lane. A lane whose budget (or the team's) is used up is not started: raise the budget first. |
+| `conclave status [--health] [--all] [--json]` | Per lane: working / waiting (for what) / sleeping (until when) / stalled / dead / paused (and whether a budget did it), last session and its cost, spend against the lane's budget, assignment, last post. Then the team's spend against its budget, questions for the Pope, unread messages, lock queues. `--health` adds failed pushes, limit exits, fast exits, unpushed work. |
 | `conclave watch [--every 1h] [--ping] [--detach]` | The steward on the box: writes `.conclave/WATCH.md` on a schedule and can ping you the summary. `--once` for cron, `--stop` to end it. |
 | `conclave tell <lane> "<msg>"` | A direct message, put into that lane's next session prompt (and it wakes a sleeping lane). Stays in `status` until `conclave ack <id>`. |
 | `conclave ask "<question>" [--wait]` / `asks` / `answer <id> "<text>"` | The Pope's queue: agents ask (you get notified), you answer from anywhere, the asker is woken with the answer. |
@@ -222,8 +226,8 @@ What's built in, so you don't have to ask:
 | `conclave retire <lane>` | Stop a lane for good and hide it from `status`. |
 | `conclave wait --file/--board-line/--lock-free/--until/--answer` · `conclave sleep 45m` | For Cardinals: start my next session when this holds. |
 | `conclave devils "<brief>" [-f file] [--only name]...` | One Devils round, in parallel. Answers land in `.conclave/devils/`. |
-| `conclave pause [names] [--now]` | Stop after the current session (`--now` kills it). Warns about unpushed work. |
-| `conclave end [--out path]` | Stop everything, check every branch is pushed, write the report (e.g. into your Obsidian vault). |
+| `conclave pause [names] [--now]` | Stop after the current session (`--now` kills it). Warns about unpushed work. A reached budget does the same by itself. |
+| `conclave end [--out path]` | Stop everything, check every branch is pushed, write the report with what each lane spent (e.g. into your Obsidian vault). |
 | `conclave ping "<msg>"` | Notify the Pope: desktop, phone (`ntfy:<topic>`) or any command. |
 | `conclave board <section> "<line>" [--as pope\|dean]` | Post a line to COORD.md, stamped and signed by the CLI. Sections take any case or a prefix (`decisions`, `res`, `req`). |
 | `conclave board [section] --since last\|2h\|09:30 [--from name] [--json]` | Read the board in time order across sections; `last` = since you last asked. |
@@ -268,11 +272,46 @@ conclave asks                               # from anywhere: what is waiting on 
 conclave answer 7 "yes, two more GPU hours"
 ```
 
+## Budgets
+
+After each session the loop reads what it cost from the runner's own output and appends it to
+`.conclave/spend.jsonl`, so totals survive restarts.
+
+```toml
+[conclave]
+budget = "2 days, $40 of API calls"   # your words, quoted to every agent; its one dollar amount is enforced
+# budget_usd = 60        # or set the number yourself (0 = never pause for money)
+# budget_tokens = 0      # the same in tokens, for lanes whose runner reports no price
+# budget_warn_at = 0.8   # you are warned at this fraction of a budget (0 = no warning)
+
+[[cardinals]]
+name = "query"
+budget_usd = 15          # optional: this lane alone is paused at $15
+```
+
+At the warning mark you get one ping. At a limit the loop sets the same stop flag as `conclave pause`: a running
+session finishes, no new one starts (for that lane, or for every lane when it is the team's budget), a line goes
+on the board under Pings and you are notified through `[pope] notify`. `conclave status` shows the lane as
+`paused, budget: ...`. To go on, raise the number in `conclave.toml` and run `conclave start`. A budget is
+checked between sessions, so the last session can go past it by up to its own cost.
+
+What each runner reports, in the form Conclave starts it:
+
+| Runner | Recorded | From |
+|---|---|---|
+| `claude` | USD and tokens | the final `result` event of its stream-json transcript (`total_cost_usd`). It is Claude Code's own figure at list prices: on a subscription login it is what the API would have charged, and with a non-Anthropic `provider` it may not match that provider's bill. |
+| `codex` | tokens only | the `tokens used` line that ends `codex exec`. Only `budget_tokens` can stop a Codex lane. |
+| `gemini`, `opencode`, `aider`, `custom` | unknown | Conclave does not read spend from these yet (`gemini -p` prints none in text mode). Their sessions are recorded and shown as **unknown**, never as $0, and no budget can stop them: use your provider's own spending limit for these lanes. |
+
+A session that is killed at its time limit before it prints a result is recorded as unknown too. Devils rounds and
+the Dean's own session are not counted.
+
 ## `status --json`
 
 `conclave status --json` is meant for scripts. Top level: `name`, `goal`, `now`, `stopped`, `cardinals`,
 `asks` (open questions), `messages` (unacknowledged), `locks` (`{name: [holder, waiters...]}`), `claims`,
-`requests`, `pings`. Each Cardinal:
+`requests`, `pings`, and `spend` for the whole team: `usd`, `tokens`, `sessions`, `no_usd_sessions`,
+`unknown_sessions`, `budget_usd`, `budget_tokens`, `warn_at`, `unknown_lanes`, `text`. Each Cardinal:
 
 | Field | Meaning |
 |---|---|
@@ -280,6 +319,9 @@ conclave answer 7 "yes, two more GPU hours"
 | `pid`, `sessions`, `running`, `started` | loop process (null if none), session count, whether a session is running and since when |
 | `running_for_s`, `wakes_in_s`, `next_wake`, `waiting_for`, `sleep_reason` | timing of the current session or the current sleep |
 | `last_exit`, `last_result`, `last_duration_s`, `last_end`, `last_log`, `last_session` | how the last session ended: `ok`, `failed`, `timed out`, `auth failed`, `usage limit`, `runner missing` |
+| `paused_reason` | for a `paused` lane that a budget stopped: `budget: <who> reached its budget: <spent> of <limit>`; null otherwise |
+| `spend` | `usd`, `tokens` (sums over the sessions that reported them; **null = not reported, not zero**), `sessions`, `no_usd_sessions`, `unknown_sessions` (neither figure), `budget_usd`, `budget_tokens` (null = none), `reports` (`usd`, `tokens` or `unknown`: what this runner can report), `text` (the line `status` prints) |
+| `last_spend` | `{usd, tokens}` of the last session, null where the runner did not report it |
 | `assignment`, `last_commit`, `last_board`, `state_head`, `inbox` | what it is working on, its last commit and board post, the top of its STATE file, unread message ids |
 | `health` | `loop_alive`, `fast_exits_in_a_row`, `limit_exits`, `auth_failures`, `timeouts`, `push_failures`, `last_push_error`, `last_push_ok`, `unpushed` |
 
@@ -290,15 +332,19 @@ conclave answer 7 "yes, two more GPU hours"
 Cardinals run unattended **with full permissions in their worktree** (`claude --dangerously-skip-permissions`,
 `codex --dangerously-bypass-approvals-and-sandbox`, `gemini --yolo`). That's what makes overnight runs
 possible, and it also means they can run any command your user can. **Run Conclaves in a container, VM or
-cloud sandbox** unless you trust the repo and the lanes. Keep secrets out of the box, and set a budget
-your provider dashboards enforce. Devils that run on an agent CLI are started read-only.
+cloud sandbox** unless you trust the repo and the lanes. Keep secrets out of the box. Set a [budget](#budgets):
+Conclave pauses the team when it is reached, for the lanes whose runner reports its spend (`claude` in USD,
+`codex` in tokens). It checks between sessions and cannot see the other runners, the Devils or the Dean, so keep
+a spending limit on your provider dashboards as the hard stop. Devils that run on an agent CLI are started
+read-only.
 
 ## Status
 
 `v0.2`: the loop, the board, the Devils, the skills, and local and remote compute all work. They're covered by
 tests that use a stand-in agent (`python -m unittest discover tests`), and were checked end to end with real
-Claude Code Cardinals and OpenRouter Devils. Next up: a live web view of the board, cost tracking per
-Cardinal, and first-class Daytona/Modal backends. Issues and PRs are welcome.
+Claude Code Cardinals and OpenRouter Devils. Cost tracking per Cardinal with a budget pause is in (USD for
+`claude`, tokens for `codex`; the other runners are recorded as unknown). Next up: a live web view of the board,
+spend for the remaining runners and the Devils, and first-class Daytona/Modal backends. Issues and PRs are welcome.
 
 ## License
 

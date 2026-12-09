@@ -9,6 +9,8 @@ STATE/NOTES files.** Write everything the next session needs into them.
 - **Goal:** {{goal}}
 - **Done when:** {{done_when}}
 - **Budget:** {{budget}}
+  (Each session's cost is recorded. When your lane's budget or the team's is reached, your loop starts no new
+  session until the Pope raises it, so leave STATE and notes complete at the end of every session.)
 
 ## Who's who
 

@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from conclave import __version__, devils, loop, messages, notify, runners, scan, waits
+from conclave import __version__, devils, loop, messages, notify, runners, scan, spend, waits
 from conclave.config import CONFIG_NAME, NAME_RE, ConfigError, Config, find_root, load, parse_env
 from conclave.providers import ProviderError, chat
 from conclave.workspace import (BOARD_SECTIONS, LANE_PLACEHOLDER, board_entries, board_new, board_post, board_section,
@@ -112,6 +112,9 @@ def cmd_init(a: argparse.Namespace) -> int:
         f"goal = {q(goal)}",
         f"done_when = {q(done)}",
         f"budget = {q(budget)}",
+        "# The one dollar amount in `budget` is enforced: at that spend every lane is paused and you are told.",
+        "# budget_usd = 40       # set the number yourself (0 = never pause for money); budget_tokens works the same",
+        "# budget_warn_at = 0.8  # you are warned at this fraction of a budget",
         f"base_branch = {q(base)}",
         "rules = [",
         '  "Test before building: every idea gets a cheap measurement and a pass mark first.",',
@@ -139,6 +142,7 @@ def cmd_init(a: argparse.Namespace) -> int:
         "",
         "# ---- Cardinals: one lane each, own branch (conclave/<name>), headless sessions in a loop.",
         "# runner: claude | codex | gemini | opencode | aider | custom.  provider = \"...\" points it at another API.",
+        "# budget_usd = 15 on a Cardinal pauses that lane alone at $15 (claude reports USD; codex only budget_tokens).",
     ]
     for cname, lane, runner, model in cards:
         lines += ["[[cardinals]]", f"name = {q(cname)}", f"lane = {q(lane)}", f"runner = {q(runner)}"]
@@ -322,6 +326,7 @@ def cmd_doctor(cfg: Config, a: argparse.Namespace) -> int:
         p = cfg.provider_for(m)
         if p and p.api_key_env:
             line(bool(p.api_key), f"{m.role} {m.name}: ${p.api_key_env} for provider {p.name}", "export it")
+    _doctor_budget(cfg)
     if a.ping:
         say("{b}Pinging providers{x} (one tiny call each)")
         seen = set()
@@ -336,6 +341,23 @@ def cmd_doctor(cfg: Config, a: argparse.Namespace) -> int:
                 line(False, f"{m.provider} / {m.model}", str(e)[:200])
     say(f"\n{'{g}All good.{x}' if not bad else f'{{r}}{bad} problem(s).{{x}}'}")
     return 1 if bad else 0
+
+
+def _doctor_budget(cfg: Config) -> None:
+    """Says which budgets are enforced, and which lanes they cannot see. Notes, not failures."""
+    team = [spend.money(cfg.budget_usd) + (" (the amount in `budget`; set budget_usd to change it, 0 for none)"
+                                           if cfg.budget_from_text else "")] if cfg.budget_usd else []
+    team += [f"{spend.count(cfg.budget_tokens)} tokens"] if cfg.budget_tokens else []
+    say(f"  {{d}}--{{x}}  team budget: {', '.join(team) if team else 'none enforced (set [conclave] budget_usd)'}")
+    for c in cfg.cardinals:
+        reports = runners.SPEND_REPORTS.get(c.runner)
+        usd, tokens = c.budget_usd or cfg.budget_usd, c.budget_tokens or cfg.budget_tokens
+        if not reports and (usd or tokens):
+            say(f"  {{y}}--{{x}}  cardinal {c.name}: runner {c.runner} does not report what it spends, so its "
+                "sessions are recorded as unknown and no budget can stop it")
+        elif reports == "tokens" and usd and not tokens:
+            say(f"  {{y}}--{{x}}  cardinal {c.name}: runner {c.runner} reports tokens but no USD, so only a "
+                "budget_tokens can stop it")
 
 
 # ---------------------------------------------------------------- who is calling
@@ -398,6 +420,11 @@ def cmd_start(cfg: Config, a: argparse.Namespace) -> int:
             continue
         if not runners.is_installed(m):
             say(f"  {{r}}{n}: `{runners.binary_for(m)}` not found{{x}}")
+            continue
+        over = spend.enforce(cfg, n)  # sets the stop flag again: a budget that is used up starts nothing
+        if over:
+            say(f"  {{r}}{n}: not started, {over}{{x}}. Raise the budget in {CONFIG_NAME} (the Pope's call), "
+                "then start again.")
             continue
         pid = loop.alive(cfg, n)
         if pid:
@@ -523,7 +550,8 @@ def cmd_assign(cfg: Config, a: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- status / health
 
-def _lane_state(cfg: Config, st: dict, pid: int | None, paused: bool, is_retired: bool) -> tuple[str, str]:
+def _lane_state(cfg: Config, st: dict, pid: int | None, paused: bool, is_retired: bool,
+                why: str = "") -> tuple[str, str]:
     """(state, detail). States: working, waiting, sleeping, stalled, paused, retired, dead, finished, not started."""
     now = time.time()
     if pid:
@@ -543,7 +571,7 @@ def _lane_state(cfg: Config, st: dict, pid: int | None, paused: bool, is_retired
     if is_retired:
         return "retired", ""
     if paused:
-        return "paused", ""
+        return "paused", why  # why: a budget did it (`spend.pause_reason`); empty when someone ran `conclave pause`
     if not st.get("sessions"):
         return "not started", ""
     if cfg.loop.max_sessions and st["sessions"] >= cfg.loop.max_sessions and not st.get("running"):
@@ -561,7 +589,12 @@ def _last_session(st: dict) -> str:
     elif res != "ok":
         res += f" (exit {st['last_exit']})"
     ago = f", ended {dur(time.time() - st['last_end_ts'])} ago" if st.get("last_end_ts") else ""
-    return f"{res} after {dur(st['last_duration_s'])}{ago}"
+    cost = ""
+    if "last_spend" in st:
+        ls = st["last_spend"]
+        cost = ", cost " + (spend.money(ls["usd"]) if ls["usd"] is not None else
+                            f"{spend.count(ls['tokens'])} tokens" if ls["tokens"] is not None else "unknown")
+    return f"{res} after {dur(st['last_duration_s'])}{ago}{cost}"
 
 
 def status_data(cfg: Config, all_: bool = False) -> dict:
@@ -571,6 +604,12 @@ def status_data(cfg: Config, all_: bool = False) -> dict:
     entries = board_entries(cfg)
     msgs = messages.all_(cfg)
     pushing = cfg.loop.push and has_remote(cfg.root)
+    money = spend.summary(cfg)
+    out["spend"] = {
+        **money["team"], "budget_usd": cfg.budget_usd or None, "budget_tokens": cfg.budget_tokens or None,
+        "warn_at": cfg.budget_warn_at, "text": spend.describe(money["team"], cfg.budget_usd, cfg.budget_tokens),
+        "unknown_lanes": [n for n, t in money["lanes"].items() if t["unknown_sessions"]],
+    }
     for c in cfg.cardinals:
         is_retired = retired(cfg, c.name)
         if is_retired and not all_:
@@ -581,12 +620,18 @@ def status_data(cfg: Config, all_: bool = False) -> dict:
         paused = (cfg.workdir / f"STOP-{c.name}").exists()
         last = git(wt, "log", "-1", "--format=%cr: %s", check=False) if wt.exists() else ""
         state_file = wt / f"STATE-{c.name}.md"
-        state, detail = _lane_state(cfg, st, pid, paused or out["stopped"], is_retired)
+        why = spend.pause_reason(cfg, c.name)
+        state, detail = _lane_state(cfg, st, pid, paused or out["stopped"], is_retired, why)
         mine = [e for e in entries if e["from"] == c.name]
         now = time.time()
+        lane = money["lanes"][c.name]
         out["cardinals"].append({
             "name": c.name, "runner": c.runner, "model": c.model, "pid": pid, "paused": paused,
             "retired": is_retired, "state": state, "detail": detail, **st,
+            "paused_reason": why if state == "paused" else None,
+            "spend": {**lane, "budget_usd": c.budget_usd or None, "budget_tokens": c.budget_tokens or None,
+                      "reports": runners.SPEND_REPORTS.get(c.runner, "unknown"),
+                      "text": spend.describe(lane, c.budget_usd, c.budget_tokens)},
             "running_for_s": round(now - st["started_ts"]) if pid and st.get("running") and st.get("started_ts") else None,
             "wakes_in_s": round(st["next_wake_ts"] - now) if pid and st.get("next_wake_ts") else None,
             "last_session": _last_session(st), "assignment": assignment(cfg, c), "last_commit": last,
@@ -640,6 +685,7 @@ def cmd_status(cfg: Config, a: argparse.Namespace) -> int:
         say(f"  {{b}}{c['name']}{{x}} ({c['runner']}{model}): {{{col}}}{c['state']}{{x}}{detail}")
         if c["last_session"]:
             say(f"    {{d}}last session ({c.get('sessions', 0) - bool(c.get('running'))}): {c['last_session']}{{x}}")
+        say(f"    {{d}}spend: {c['spend']['text']}{{x}}")
         if c["assignment"]:
             say(f"    {{d}}assignment: {c['assignment'][:110]}{{x}}")
         if c["last_commit"]:
@@ -661,6 +707,13 @@ def cmd_status(cfg: Config, a: argparse.Namespace) -> int:
     hidden = sum(retired(cfg, c.name) for c in cfg.cardinals) if not a.all else 0
     if hidden:
         say(f"  {{d}}{hidden} retired lane(s) hidden; --all shows them{{x}}")
+    sp = d["spend"]
+    used = max([sp[u] / sp[f"budget_{u}"] for u in ("usd", "tokens") if sp[u] is not None and sp[f"budget_{u}"]],
+               default=0)
+    col = "r" if used >= 1 else "y" if sp["warn_at"] and used >= sp["warn_at"] else "x"
+    say(f"{{b}}Team spend{{x}}: {{{col}}}{sp['text']}{{x}}"
+        + (f"  {{d}}(cost unknown for: {', '.join(sp['unknown_lanes'])}){{x}}" if sp["unknown_lanes"] else "")
+        + ("" if sp["budget_usd"] or sp["budget_tokens"] else "  {d}(no budget enforced){x}"))
     if d["asks"]:
         say("{b}Waiting on the Pope{x}  {d}(conclave answer <id> \"...\"){x}")
         for m in d["asks"]:
@@ -728,6 +781,7 @@ def watch_report(cfg: Config) -> tuple[str, str]:
             f"- Last result: {res[-1]['at']} {res[-1]['text'][:400]}" if res else "- Last result: none posted",
             f"- Doing: {claim[-1]['text'][:300] if claim else c['assignment'] or '(no claim, no assignment)'}",
             f"- Last session: {c['last_session'] or 'none yet'}",
+            f"- Spend: {c['spend']['text']}",
             f"- Health: {', '.join(bad) or 'ok'} (fast exits in a row {h['fast_exits_in_a_row']}, usage-limit exits "
             f"{h['limit_exits']}, login failures {h['auth_failures']}, failed pushes {h['push_failures']}, "
             f"unpushed: {h['unpushed'] or 'nothing'})", "",
@@ -736,7 +790,11 @@ def watch_report(cfg: Config) -> tuple[str, str]:
         lines += ["## Locks", ""]
         lines += [f"- {n}: " + "; ".join(f"{e['who']} {e['state']} {dur(time.time() - e['since_ts'])}" for e in rows)
                   for n, rows in d["locks"].items()]
+    lines += ["", "## Team spend", "", d["spend"]["text"]
+              + (f" (cost unknown for: {', '.join(d['spend']['unknown_lanes'])})" if d["spend"]["unknown_lanes"] else "")]
     summary = ", ".join(f"{n} {s}" for s, n in sorted(counts.items())) or "no lanes"
+    if d["spend"]["sessions"]:
+        summary += f". Spend: {d['spend']['text']}"
     if trouble:
         summary += f". Trouble: {'; '.join(trouble)}"
     if d["asks"]:
@@ -800,17 +858,20 @@ def cmd_watch(cfg: Config, a: argparse.Namespace) -> int:
 # ---------------------------------------------------------------- report
 
 def write_report(cfg: Config, dest: Path | None) -> Path:
+    money = spend.summary(cfg)
     lines = [
         "---", f"title: Conclave {cfg.name}", f"created: {utcnow()[:10]}", "tags: [conclave, agent-team]", "---", "",
         f"# Conclave: {cfg.name}", "", f"> **Goal:** {cfg.goal}  ", f"> **Done when:** {cfg.done_when}  ",
-        f"> **Budget:** {cfg.budget}", "", "## Cardinals", "",
+        f"> **Budget:** {cfg.budget}  ",
+        f"> **Spent:** {spend.describe(money['team'], cfg.budget_usd, cfg.budget_tokens)}", "", "## Cardinals", "",
     ]
     for c in cfg.cardinals:
         wt = worktree(cfg, c)
         st = loop.read_state(cfg, c.name)
         lines += [f"### {c.name} ({c.runner}{' / ' + c.model if c.model else ''})", "",
-                  f"Lane: {c.lane or '(see lane file)'}  ", f"Branch: `conclave/{c.name}`, {st.get('sessions', 0)} sessions",
-                  ""]
+                  f"Lane: {c.lane or '(see lane file)'}  ",
+                  f"Branch: `conclave/{c.name}`, {st.get('sessions', 0)} sessions  ",
+                  f"Spend: {spend.describe(money['lanes'][c.name], c.budget_usd, c.budget_tokens)}", ""]
         sf = wt / f"STATE-{c.name}.md"
         if sf.exists():
             lines += ["**Final state:**", "", sf.read_text().strip(), ""]

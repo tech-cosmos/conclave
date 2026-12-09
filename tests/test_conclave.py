@@ -424,5 +424,276 @@ class WaitLoopTests(unittest.TestCase):
         self.assertIn("cut off after 60 minutes", prompt)
 
 
+# What `claude -p --output-format stream-json --verbose` ends a session with (fields cut to the ones that are read).
+# A session can print several result events; total_cost_usd and modelUsage are running totals, usage is per turn.
+CLAUDE_LOG = "\n".join([
+    '{"type":"system","subtype":"init","session_id":"s"}',
+    '{"type":"assistant","message":{"content":[{"type":"text","text":"{\\"type\\":\\"result\\",\\"total_cost_usd\\":99}"}]}}',
+    '{"total_cost_usd":0.7713344,"usage":{"input_tokens":38,"output_tokens":4858,"cache_read_input_tokens":1039312,'
+    '"cache_creation_input_tokens":58270},"modelUsage":{"claude-opus-5-5":{"inputTokens":38,"outputTokens":4858,'
+    '"cacheReadInputTokens":1039312,"cacheCreationInputTokens":58270,"costUSD":0.7713344}},"is_error":false,'
+    '"subtype":"success","type":"result"}',
+    'Background tasks still running 10m after the last turn; stopping them.',
+    '{"total_cost_usd":2.2638276,"usage":{"input_tokens":78,"output_tokens":17109,"cache_read_input_tokens":3247432,'
+    '"cache_creation_input_tokens":32210},"modelUsage":{"claude-opus-5-5":{"inputTokens":100,"outputTokens":20000,'
+    '"cacheReadInputTokens":4000000,"cacheCreationInputTokens":90000,"costUSD":2.0},"claude-haiku-5-5":{"inputTokens":40,'
+    '"outputTokens":5722,"cacheReadInputTokens":954178,"cacheCreationInputTokens":4749,"costUSD":0.2638276}},'
+    '"is_error":false,"subtype":"success","type":"result"}',
+]) + "\n"
+
+# How `codex exec` ends its output: one total, no price.
+CODEX_LOG = "OpenAI Codex v0.167.2\n--------\nmodel: gpt-6.1-sol\n--------\ncodex\nDone.\ntokens used\n37,633\nDone.\n"
+
+# A stand-in for the claude binary: one commit, then the result event a real session ends with.
+FAKE_CLAUDE = textwrap.dedent("""\
+    #!/bin/bash
+    for prompt; do :; done
+    echo "$prompt" > last_prompt.txt
+    echo "s$CONCLAVE_SESSION" >> STATE-$CONCLAVE_NAME.md
+    git add -A && git commit -qm "$CONCLAVE_NAME s$CONCLAVE_SESSION"
+    echo '{"type":"system","subtype":"init"}'
+    echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":'"$FAKE_COST"',"modelUsage":{"m":{"inputTokens":10,"outputTokens":20,"cacheReadInputTokens":300,"cacheCreationInputTokens":70,"costUSD":'"$FAKE_COST"'}}}'
+""")
+
+
+class SpendTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def unit_cfg(self, team: str = "", alpha: str = ""):
+        toml = BASE.replace('done_when = "fast"', f'done_when = "fast"\n{team}')
+        toml = toml.replace('name = "alpha"', f'name = "alpha"\n{alpha}')
+        cfg = config.load(make_repo(self.tmp, toml + '\n[pope]\nnotify = "none"\n'))
+        scaffold(cfg)
+        return cfg
+
+    def session(self, cfg, lane: str, i: int, text: str):
+        from conclave import spend
+        log = cfg.workdir / "logs" / f"{lane}-0101T0000-{i}.log"
+        log.write_text(text)
+        return spend.record(cfg, cfg.cardinal(lane), i, log)
+
+    def loop_repo(self, runner: str, team: str = "", lane: str = "", loop: str = "max_sessions = 0"):
+        """A repo whose one or two lanes run a stand-in agent; returns (root, the env the loop needs)."""
+        bin_ = self.tmp / "bin"
+        bin_.mkdir()
+        for name, body in (("claude", FAKE_CLAUDE), ("agent.sh", FAKE_AGENT)):
+            (bin_ / name).write_text(body)
+            (bin_ / name).chmod(0o755)
+        self.pinged = self.tmp / "pinged.txt"
+        root = make_repo(self.tmp, f"""
+            [conclave]
+            name = "money"
+            goal = "g"
+            {team}
+            [[cardinals]]
+            name = "solo"
+            {runner}
+            {lane}
+            [[cardinals]]
+            name = "other"
+            {runner}
+            [loop]
+            {loop}
+            pause_between_s = 0
+            push = false
+            [pope]
+            notify = "command:echo {{message}} >> {self.pinged}"
+        """)
+        return root, {"PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "PYTHON": sys.executable}
+
+    def test_spend_is_read_from_each_runners_own_output(self):
+        m = lambda runner: config.Member("x", "cardinal", runner)  # noqa: E731
+        log = self.tmp / "s.log"
+        log.write_text(CLAUDE_LOG)
+        u = runners.usage(m("claude"), log)  # the last result event: running totals, every model added up
+        self.assertAlmostEqual(u["usd"], 2.2638276)
+        self.assertEqual(u["detail"], {"input": 140, "output": 25722, "cache_read": 4954178, "cache_write": 94749})
+        self.assertEqual(u["tokens"], 140 + 25722 + 4954178 + 94749)
+        log.write_text(CLAUDE_LOG.replace('"modelUsage"', '"modelUsageGone"'))  # per-turn usage is added up instead
+        self.assertEqual(runners.usage(m("claude"), log)["detail"]["output"], 4858 + 17109)
+        log.write_text('{"type":"assistant"}\n[conclave] session timed out after 90 min\n')  # killed: no result event
+        self.assertEqual(runners.usage(m("claude"), log), {"usd": None, "tokens": None, "detail": {}})
+        log.write_text(CODEX_LOG)
+        self.assertEqual(runners.usage(m("codex"), log), {"usd": None, "tokens": 37633, "detail": {}})
+        for text in (CLAUDE_LOG, CODEX_LOG):  # these print no spend Conclave can read: unknown, whatever the text holds
+            log.write_text(text)
+            for runner in ("gemini", "opencode", "aider", "custom"):
+                self.assertEqual(runners.usage(m(runner), log), {"usd": None, "tokens": None, "detail": {}}, runner)
+        self.assertEqual(runners.usage(m("claude"), self.tmp / "missing.log")["usd"], None)
+
+    def test_budget_keys_build_on_the_budget_line(self):
+        self.assertEqual(config.dollars_in("2 days, $40 of API calls"), 40)
+        self.assertEqual(config.dollars_in("$1,500.50, a week"), 1500.5)
+        self.assertEqual(config.dollars_in("$2k"), 2000)
+        self.assertIsNone(config.dollars_in("$5 a run, $200 in all"))  # which one? not guessed
+        self.assertIsNone(config.dollars_in("1 H100 for 5 nights"))
+        cfg = self.unit_cfg('budget = "2 days, $40 of API calls"', "budget_usd = 15\nbudget_tokens = 2000000")
+        self.assertEqual((cfg.budget_usd, cfg.budget_from_text, cfg.budget_warn_at), (40, True, 0.8))
+        self.assertEqual((cfg.cardinal("alpha").budget_usd, cfg.cardinal("alpha").budget_tokens), (15, 2000000))
+        toml = (self.tmp / "repo/conclave.toml")
+        base = toml.read_text()
+        toml.write_text(base.replace('budget = "2 days', 'budget_usd = 0\nbudget_warn_at = 0.5\nbudget = "2 days'))
+        cfg = config.load(self.tmp / "repo")
+        self.assertEqual((cfg.budget_usd, cfg.budget_from_text, cfg.budget_warn_at), (0, False, 0.5))
+        for bad in ('budget_warn_at = 1.5\nbudget = "2 days', 'budget_usd = "forty"\nbudget = "2 days',
+                    'budget_tokens = -1\nbudget = "2 days'):
+            toml.write_text(base.replace('budget = "2 days', bad))
+            with self.assertRaises(config.ConfigError, msg=bad):
+                config.load(self.tmp / "repo")
+        toml.write_text(base.replace('name = "codex-devil"', 'name = "codex-devil"\nbudget_usd = 3'))
+        with self.assertRaises(config.ConfigError):  # only Cardinals are metered
+            config.load(self.tmp / "repo")
+
+    def test_totals_keep_usd_tokens_and_unknown_apart(self):
+        from conclave import spend
+        cfg = self.unit_cfg("budget_usd = 10")
+        self.assertEqual(spend.summary(cfg)["team"]["usd"], None)
+        self.assertIn("no sessions recorded yet", spend.describe(spend.summary(cfg)["team"], 10))
+        self.session(cfg, "alpha", 1, CLAUDE_LOG)
+        self.session(cfg, "alpha", 2, CLAUDE_LOG)
+        self.session(cfg, "alpha", 3, "killed\n")  # a claude session with no result event
+        self.session(cfg, "gamma", 1, "opencode prints no spend\n")
+        s = spend.summary(cfg)
+        self.assertAlmostEqual(s["lanes"]["alpha"]["usd"], 2 * 2.2638276, places=5)
+        self.assertEqual((s["lanes"]["alpha"]["sessions"], s["lanes"]["alpha"]["unknown_sessions"]), (3, 1))
+        self.assertEqual(s["lanes"]["beta"], {"usd": None, "tokens": None, "sessions": 0, "no_usd_sessions": 0,
+                                               "unknown_sessions": 0})
+        self.assertEqual((s["lanes"]["gamma"]["usd"], s["lanes"]["gamma"]["tokens"]), (None, None))
+        self.assertEqual(spend.describe(s["lanes"]["alpha"], 15), "$4.53 of $15.00 (30%), plus 1 session(s) with no USD figure")
+        text = spend.describe(s["lanes"]["gamma"], 15)
+        self.assertTrue(text.startswith("unknown (1 session(s)"), text)
+        self.assertIn("the $15.00 budget cannot be checked", text)
+        self.assertNotIn("$0", text)
+        self.assertAlmostEqual(s["team"]["usd"], 2 * 2.2638276, places=5)
+        self.assertEqual(s["team"]["unknown_sessions"], 2)
+        with open(cfg.workdir / "spend.jsonl", "a") as f:
+            f.write('{"lane": "alp')  # a torn last line hides nothing
+        self.assertEqual(spend.summary(cfg)["team"]["sessions"], 4)
+
+    def test_token_only_lanes_are_stopped_by_a_token_budget(self):
+        from conclave import spend
+        toml = BASE.replace('runner = "opencode"', 'runner = "codex"\nbudget_usd = 1\nbudget_tokens = 70000')
+        cfg = config.load(make_repo(self.tmp, toml + '\n[pope]\nnotify = "none"\n'))
+        scaffold(cfg)
+        self.session(cfg, "gamma", 1, CODEX_LOG)
+        self.assertIsNone(spend.enforce(cfg, "gamma"))  # 37,633 of 70,000: under the 80% mark, nothing said
+        self.assertEqual(board_section(cfg, "Pings"), [])
+        self.session(cfg, "gamma", 2, CODEX_LOG)
+        self.assertEqual(spend.enforce(cfg, "gamma"), "gamma reached its budget: 75k tokens of 70k tokens")
+        t = spend.summary(cfg)["lanes"]["gamma"]
+        self.assertEqual((t["usd"], t["tokens"]), (None, 75266))
+        self.assertEqual(spend.describe(t, 1, 70000),
+                         "75k tokens of 70k tokens (108%), no USD reported, the $1.00 budget cannot be checked")
+        self.assertTrue((cfg.workdir / "STOP-gamma").exists())
+        self.assertFalse((cfg.workdir / "STOP").exists())
+        self.assertIsNone(spend.enforce(cfg, "alpha"))  # another lane is not touched
+
+    def test_a_lane_is_warned_then_paused_at_its_budget_across_restarts(self):
+        root, env = self.loop_repo('runner = "claude"', lane="budget_usd = 1")
+        once = lambda: cli(root, "loop", "solo", "--once", FAKE_COST="0.45", **env)  # noqa: E731
+        cfg = config.load(root)
+        self.assertEqual(once().returncode, 0)  # $0.45 of $1: nothing to say
+        self.assertEqual(board_section(cfg, "Pings"), [])
+        self.assertEqual(once().returncode, 0)  # a new loop process: $0.90, past the 80% mark
+        pings = board_section(cfg, "Pings")
+        self.assertEqual(len(pings), 1)
+        self.assertIn(" conclave: budget warning: solo has used $0.90 of $1.00 (90%)", pings[0])
+        self.assertFalse((root / ".conclave/STOP-solo").exists())
+        prompt = (root / ".conclave/worktrees/solo/last_prompt.txt").read_text()
+        self.assertIn("Budget: your lane has used $0.45 of $1.00.", prompt)
+        self.assertEqual(once().returncode, 0)  # $1.35: the limit
+        pings = board_section(cfg, "Pings")
+        self.assertEqual(len(pings), 2)
+        self.assertIn("budget reached, solo is paused: solo reached its budget: $1.35 of $1.00", pings[1])
+        self.assertIn("conclave start solo", pings[1])
+        self.assertIn("budget reached, solo is paused", self.pinged.read_text())  # the Pope was notified too
+        self.assertEqual(len(self.pinged.read_text().splitlines()), 2)
+        self.assertTrue((root / ".conclave/STOP-solo").read_text().startswith("budget: "))
+        self.assertFalse((root / ".conclave/STOP").exists())
+
+        # nothing starts until the budget is raised, and nothing is announced twice
+        (root / ".conclave/STOP-solo").unlink()
+        r = cli(root, "loop", "solo", FAKE_COST="0.45", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = cli(root, "start", "solo", FAKE_COST="0.45", **env)
+        self.assertIn("solo: not started, solo reached its budget: $1.35 of $1.00", r.stdout)
+        self.assertEqual(json.loads((root / ".conclave/run/solo.json").read_text())["sessions"], 3)
+        self.assertEqual(len(board_section(cfg, "Pings")), 2)
+        self.assertIn("not starting a session", (root / ".conclave/logs/loop-solo.log").read_text())
+
+        d = json.loads(cli(root, "status", "--json").stdout)
+        solo, other = d["cardinals"]
+        self.assertEqual((solo["state"], solo["detail"]), ("paused", "budget: solo reached its budget: $1.35 of $1.00"))
+        self.assertEqual(solo["paused_reason"], solo["detail"])
+        self.assertAlmostEqual(solo["spend"]["usd"], 1.35)
+        self.assertEqual((solo["spend"]["tokens"], solo["spend"]["sessions"], solo["spend"]["unknown_sessions"]), (1200, 3, 0))
+        self.assertEqual((solo["spend"]["budget_usd"], solo["spend"]["reports"]), (1, "usd"))
+        self.assertEqual(solo["last_spend"], {"usd": 0.45, "tokens": 400})
+        self.assertEqual((other["state"], other["paused_reason"], other["spend"]["usd"]), ("not started", None, None))
+        self.assertAlmostEqual(d["spend"]["usd"], 1.35)
+        self.assertEqual((d["spend"]["budget_usd"], d["spend"]["unknown_lanes"]), (None, []))
+        text = cli(root, "status").stdout
+        self.assertIn("solo (claude): paused, budget: solo reached its budget: $1.35 of $1.00", text)
+        self.assertIn("spend: $1.35 of $1.00 (135%)", text)
+        self.assertIn("spend: no sessions recorded yet", text)
+        self.assertIn("Team spend: $1.35  (no budget enforced)", text)
+        self.assertIn("cost $0.45", text)
+        self.assertIn("- Spend: $1.35 of $1.00 (135%)", cli(root, "watch", "--once").stdout)
+
+        # the Pope raises it: the lane runs again and the new limit gets its own warning
+        toml = root / "conclave.toml"
+        toml.write_text(toml.read_text().replace("budget_usd = 1", "budget_usd = 2"))
+        (root / ".conclave/STOP-solo").unlink()  # what `conclave start solo` does first
+        r = cli(root, "loop", "solo", "--once", FAKE_COST="0.45", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads((root / ".conclave/run/solo.json").read_text())["sessions"], 4)
+        self.assertIn("budget warning: solo has used $1.80 of $2.00 (90%)", board_section(cfg, "Pings")[-1])
+
+    def test_the_team_budget_pauses_every_lane(self):
+        root, env = self.loop_repo('runner = "claude"', team='budget = "an afternoon, $1 of API calls"')
+        r = cli(root, "loop", "solo", FAKE_COST="0.6", **env)  # no session limit: only the budget can end this loop
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg = config.load(root)
+        self.assertEqual(json.loads((root / ".conclave/run/solo.json").read_text())["sessions"], 2)
+        self.assertIn("paused: the Conclave reached its budget: $1.20 of $1.00",
+                      (root / ".conclave/logs/loop-solo.log").read_text())
+        self.assertTrue((root / ".conclave/STOP").read_text().startswith("budget: the Conclave reached"))
+        pings = board_section(cfg, "Pings")
+        self.assertEqual(len(pings), 1)  # 60% then 120%: no warning came first
+        self.assertIn("budget reached, every lane is paused", pings[0])
+        r = cli(root, "loop", "other", FAKE_COST="0.6", **env)  # the other lane starts nothing either
+        self.assertFalse((root / ".conclave/run/other.json").exists())
+        d = json.loads(cli(root, "status", "--json").stdout)
+        self.assertEqual([c["state"] for c in d["cardinals"]], ["paused", "paused"])
+        self.assertIn("the Conclave reached its budget", d["cardinals"][1]["paused_reason"])
+        self.assertEqual((d["spend"]["budget_usd"], d["spend"]["text"]), (1, "$1.20 of $1.00 (120%)"))
+        self.assertIn("Team spend: $1.20 of $1.00 (120%)", cli(root, "status").stdout)
+        self.assertIn("not started, the Conclave reached its budget", cli(root, "start", **env).stdout)
+        self.assertEqual(len(board_section(cfg, "Pings")), 1)
+        self.assertIn("**Spent:** $1.20 of $1.00 (120%)", (Path(cli(root, "report").stdout.strip())).read_text())
+
+    def test_a_runner_that_reports_nothing_is_unknown_never_zero(self):
+        runner = f'runner = "custom"\ncommand = ["{self.tmp}/bin/agent.sh", "{{prompt}}"]'
+        root, env = self.loop_repo(runner, team="budget_usd = 0.01", lane="budget_usd = 0.01", loop="max_sessions = 2")
+        r = cli(root, "loop", "solo", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = [json.loads(ln) for ln in (root / ".conclave/spend.jsonl").read_text().splitlines()]
+        self.assertEqual([(x["lane"], x["session"], x["usd"], x["tokens"]) for x in rows],
+                         [("solo", 1, None, None), ("solo", 2, None, None)])
+        self.assertFalse((root / ".conclave/STOP-solo").exists())  # an unknown cost is not a reached budget
+        d = json.loads(cli(root, "status", "--json").stdout)
+        solo = d["cardinals"][0]
+        self.assertEqual((solo["spend"]["usd"], solo["spend"]["tokens"], solo["spend"]["unknown_sessions"]), (None, None, 2))
+        self.assertEqual((solo["spend"]["reports"], solo["last_spend"]), ("unknown", {"usd": None, "tokens": None}))
+        self.assertEqual((d["spend"]["usd"], d["spend"]["unknown_lanes"]), (None, ["solo"]))
+        text = cli(root, "status").stdout
+        self.assertIn("spend: unknown (2 session(s); the runner does not report what it spends)", text)
+        self.assertIn("cost unknown", text)
+        self.assertIn("(cost unknown for: solo)", text)
+        self.assertNotIn("$0.00", text)
+        self.assertIn("does not report what it spends", cli(root, "doctor").stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

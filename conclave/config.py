@@ -56,6 +56,8 @@ class Member:
     args: list[str] = field(default_factory=list)  # extra CLI args appended to the runner command
     env: dict[str, str] = field(default_factory=dict)
     persona: str = ""  # devils: what kind of contrarian this one is
+    budget_usd: float = 0  # cardinals: this lane is paused once its sessions have cost this much (0 = no limit)
+    budget_tokens: int = 0  # the same in tokens, for runners that report tokens but no price
 
 
 @dataclass
@@ -109,7 +111,7 @@ class Config:
     name: str
     goal: str
     done_when: str
-    budget: str
+    budget: str  # the Pope's words (money, hours, scarce runs), quoted to every agent
     rules: list[str]
     base_branch: str
     providers: dict[str, Provider]
@@ -122,6 +124,10 @@ class Config:
     board: Board = field(default_factory=Board)
     limits: Limits = field(default_factory=Limits)
     env_file: str = ""
+    budget_usd: float = 0  # every lane is paused once the team's sessions have cost this much (0 = no limit)
+    budget_tokens: int = 0
+    budget_warn_at: float = 0.8  # the Pope is warned at this fraction of a budget (0 = no warning)
+    budget_from_text: bool = False  # budget_usd was read from the one dollar amount in `budget`
 
     @property
     def workdir(self) -> Path:
@@ -190,8 +196,25 @@ def find_root(start: Path | None = None) -> Path:
     raise ConfigError(f"no {CONFIG_NAME} found here or above. Run `conclave init` first.")
 
 
+DOLLARS_RE = re.compile(r"\$\s?(\d[\d,]*(?:\.\d+)?)(k\b)?", re.I)
+
+
+def dollars_in(text: str) -> float | None:
+    """The dollar amount a budget line states ("2 days, $40 of API calls" -> 40), if it states exactly one."""
+    found = {float(n.replace(",", "")) * (1000 if k else 1) for n, k in DOLLARS_RE.findall(text)}
+    return found.pop() if len(found) == 1 else None
+
+
+def _amount(d: dict, key: str, where: str, top: float | None = None) -> float:
+    v = d.get(key, 0)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 or (top is not None and v > top):
+        raise ConfigError(f"{where}: {key} must be a number{f' from 0 to {top:g}' if top is not None else ', 0 or more'}")
+    return v
+
+
 def _member(d: dict, role: str, default_name: str) -> Member:
-    known = {"name", "runner", "model", "provider", "lane", "paths", "command", "args", "env", "persona"}
+    known = {"name", "runner", "model", "provider", "lane", "paths", "command", "args", "env", "persona",
+             "budget_usd", "budget_tokens"}
     extra = set(d) - known
     if extra:
         raise ConfigError(f"{role} {d.get('name', default_name)!r}: unknown keys {sorted(extra)}")
@@ -203,10 +226,14 @@ def _member(d: dict, role: str, default_name: str) -> Member:
         raise ConfigError(f"{role} {name!r}: runner = \"custom\" needs command = [...]")
     if runner == "api" and not d.get("provider"):
         raise ConfigError(f"{role} {name!r}: runner = \"api\" needs a provider")
+    if role != "cardinal" and ("budget_usd" in d or "budget_tokens" in d):
+        raise ConfigError(f"{role} {name!r}: budgets are for Cardinals (and [conclave] for the whole team)")
     return Member(
         name=name, role=role, runner=runner, model=d.get("model"), provider=d.get("provider"),
         lane=d.get("lane", ""), paths=list(d.get("paths", [])), command=d.get("command"),
         args=list(d.get("args", [])), env=dict(d.get("env", {})), persona=d.get("persona", ""),
+        budget_usd=_amount(d, "budget_usd", f"{role} {name!r}"),
+        budget_tokens=int(_amount(d, "budget_tokens", f"{role} {name!r}")),
     )
 
 
@@ -258,7 +285,13 @@ def load(root: Path | None = None) -> Config:
         budget=c.get("budget", ""), rules=list(c.get("rules", [])), base_branch=c.get("base_branch", "main"),
         providers=providers, dean=dean, cardinals=cardinals, devils=devils, compute=compute, loop=loop, pope=pope,
         board=board, limits=limits, env_file=c.get("env_file", ""),
+        budget_usd=_amount(c, "budget_usd", "[conclave]"), budget_tokens=int(_amount(c, "budget_tokens", "[conclave]")),
+        budget_warn_at=_amount({"budget_warn_at": 0.8, **c}, "budget_warn_at", "[conclave]", top=1),
     )
+    if "budget_usd" not in c:  # no number given: enforce the dollar amount the Pope wrote in `budget`, if there is one
+        stated = dollars_in(cfg.budget)
+        if stated:
+            cfg.budget_usd, cfg.budget_from_text = stated, True
     for m in [dean, *cardinals, *devils]:
         cfg.provider_for(m)  # validates provider names
     return cfg

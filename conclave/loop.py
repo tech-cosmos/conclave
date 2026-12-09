@@ -19,8 +19,8 @@ import threading
 import time
 from pathlib import Path
 
-from conclave import messages, notify, runners, waits
-from conclave.config import IDENTITY_VARS, Config, Member
+from conclave import messages, notify, runners, spend, waits
+from conclave.config import IDENTITY_VARS, Config, ConfigError, Member, load
 from conclave.providers import provider_env
 from conclave.workspace import board_section, ensure_worktree, git, has_remote, lane_file, scaffold, utcnow
 
@@ -39,6 +39,7 @@ SESSION_PROMPT = (
     "`conclave wait` with what you are waiting for (`--file <path>`, `--board-line <regex>`, `--lock-free <name>`, "
     "`--until <45m|HH:MM>`, `--answer <id>`), or `conclave sleep <45m>`. Your next session starts when it holds.\n"
     "{limits}"
+    "{budget}"
     "It is {now} (UTC); `date -u` gives the time later on. The board stamps every post itself, so never "
     "write a time or your name into the text of one. Never print the environment or list process arguments "
     "(`env`, `printenv`, `ps e`, `ps aux`): session logs get published. This is unattended session {i}."
@@ -171,9 +172,18 @@ def _limits_text(cfg: Config) -> str:
     return f"Limits of this box: {'; '.join(parts)}.\n" if parts else ""
 
 
+def _fresh(cfg: Config) -> Config:
+    """conclave.toml as it is now, so a budget the Pope raises or lowers applies to loops that are already running."""
+    try:
+        return load(cfg.root)
+    except (ConfigError, OSError):
+        return cfg
+
+
 def run_session(cfg: Config, m: Member, wt: Path, i: int) -> tuple[int, float, Path]:
     prompt = SESSION_PROMPT.format(name=m.name, workdir=cfg.workdir, lane=lane_file(cfg, m), now=utcnow(), i=i,
-                                   inbox=_inbox_text(cfg, m.name, i), limits=_limits_text(cfg))
+                                   inbox=_inbox_text(cfg, m.name, i), limits=_limits_text(cfg),
+                                   budget=spend.prompt_line(_fresh(cfg), m.name))
     argv, extra = runners.build(cfg, m, prompt, mode="work")
     env = {**os.environ, **extra, "CONCLAVE_SESSION": str(i), "CONCLAVE_LOCK_DIR": str(cfg.workdir / "run")}
     log = cfg.workdir / "logs" / f"{m.name}-{time.strftime('%m%dT%H%M', time.gmtime())}-{i}.log"
@@ -236,7 +246,10 @@ def loop(cfg: Config, name: str, once: bool = False) -> int:
     i = st.get("sessions", 0)
     _log(cfg, name, f"loop started in {wt} (runner {m.runner}{' / ' + m.model if m.model else ''})")
     try:
-        while not stopped(cfg, name):
+        over = spend.enforce(_fresh(cfg), name)  # e.g. restarted without raising the budget
+        if over:
+            _log(cfg, name, f"not starting a session: {over}")
+        while not over and not stopped(cfg, name):
             if cfg.loop.max_sessions and i >= cfg.loop.max_sessions:
                 _log(cfg, name, f"max_sessions {cfg.loop.max_sessions} already reached")
                 break
@@ -269,9 +282,17 @@ def loop(cfg: Config, name: str, once: bool = False) -> int:
             if result == "auth failed" and st.get("last_result") != "auth failed":  # once per streak
                 notify.ping(cfg, f"{name}: login failed, its sessions exit at once. Fix the login on the box, "
                                  f"then `conclave start {name}`.", "conclave")
+            st.pop("last_spend", None)
+            if code != 127:  # a runner that never started spent nothing; any other session is counted, known or not
+                row = spend.record(cfg, m, i, log)
+                st["last_spend"] = {"usd": row["usd"], "tokens": row["tokens"]}
             st.update(running=False, last_exit=code, last_result=result, last_duration_s=round(dur),
                       last_end=utcnow(), last_end_ts=time.time(), last_log=str(log))
             _save(cfg, name, st)
+            over = spend.enforce(_fresh(cfg), name)
+            if over:  # the stop flag is set: this lane starts no new session until the budget is raised
+                _log(cfg, name, f"paused: {over}")
+                break
             if once or (cfg.loop.max_sessions and i >= cfg.loop.max_sessions):
                 _log(cfg, name, "session limit reached" if not once else "single session done")
                 break
