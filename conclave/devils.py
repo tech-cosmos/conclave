@@ -5,15 +5,16 @@ Devils are deliberately *different* models from the Cardinals, so they don't sha
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from conclave import runners
-from conclave.config import Config, Member
-from conclave.providers import chat
-from conclave.workspace import board_append, template, utcnow, worktree
+from conclave import runners, spend
+from conclave.config import Config, ConfigError, Member
+from conclave.providers import chat_usage
+from conclave.workspace import board_post, template, utcnow, worktree
 
 DEFAULT_PERSONA = "a sharp, skeptical senior engineer who has seen this kind of problem before"
 
@@ -32,34 +33,62 @@ def context(cfg: Config, max_chars: int = 24000) -> str:
     return text[:max_chars]
 
 
-def ask_one(cfg: Config, d: Member, brief: str, ctx: str) -> str:
+NO_USE = {"usd": None, "tokens": None, "detail": {}}
+
+
+def ask_one(cfg: Config, d: Member, brief: str, ctx: str) -> tuple[str, dict | None]:
+    """(the Devil's answer, what it used). Usage is None when no call was made at all, so nothing is recorded;
+    a call that ran but reported nothing is recorded as unknown."""
     system = template("devil-system.md").replace("{{persona}}", d.persona or DEFAULT_PERSONA)
     user = f"{ctx}\n\n=== THE BRIEF FROM THE DEAN ===\n{brief}"
     try:
         if d.runner == "api":
-            return chat(cfg.provider_for(d), d.model or "", system, user)
+            return chat_usage(cfg.provider_for(d), d.model or "", system, user)
         argv, extra = runners.build(cfg, d, f"{system}\n\n{user}", mode="advise")
+    except Exception as e:
+        return f"(failed: {e})", None
+    try:
         p = subprocess.run(argv, cwd=cfg.root, env={**os.environ, **extra}, capture_output=True, text=True,
                            stdin=subprocess.DEVNULL, timeout=1800)
-        out = p.stdout.strip()
-        return out if p.returncode == 0 and out else f"(failed, exit {p.returncode})\n{out}\n{p.stderr[-2000:]}"
-    except Exception as e:
-        return f"(failed: {e})"
+    except FileNotFoundError as e:
+        return f"(failed: {e})", None
+    except Exception as e:  # e.g. timed out: it ran and spent something Conclave cannot read
+        return f"(failed: {e})", dict(NO_USE)
+    use = runners.usage_text(d, p.stdout + "\n" + p.stderr)
+    out = p.stdout.strip()
+    if d.runner == "claude":  # --output-format json: {"type": "result", "result": "<the answer>", ...}
+        try:
+            obj = json.loads(out)
+            if isinstance(obj, dict) and isinstance(obj.get("result"), str):
+                out = obj["result"].strip()
+        except ValueError:
+            pass  # not JSON (an older CLI, or an error message): keep what it printed
+    return (out if p.returncode == 0 and out else f"(failed, exit {p.returncode})\n{out}\n{p.stderr[-2000:]}"), use
 
 
 def round_(cfg: Config, brief: str, only: list[str] | None = None) -> Path:
     devils = [d for d in cfg.devils if not only or d.name in only]
     if not devils:
         raise SystemExit("no Devils configured: add [[devils]] to conclave.toml")
+    over = spend.enforce(cfg, None)  # a team cap that is used up stops the Devils too
+    if over:
+        raise ConfigError(f"no Devils round: {over}. Raising the cap is the Pope's decision.")
     ctx = context(cfg)
     with ThreadPoolExecutor(max_workers=len(devils)) as ex:
         answers = list(ex.map(lambda d: ask_one(cfg, d, brief, ctx), devils))
     stamp = utcnow().replace(":", "")
     out = cfg.workdir / "devils" / f"{stamp}.md"
+    out.parent.mkdir(parents=True, exist_ok=True)  # a round may be the first thing a new Conclave does
     body = [f"# Devils round {utcnow()}", "", "## Brief", "", brief, ""]
-    for d, a in zip(devils, answers):
+    rows = []
+    for d, (a, use) in zip(devils, answers):
         on = d.runner + (f" / {d.model}" if d.model else "") + (f" via {d.provider}" if d.provider else "")
         body += [f"## {d.name} ({on})", "", a, ""]
+        if use is not None:
+            rows.append(spend.record_devil(cfg, d, out.name, use))
+    cost = spend.describe(spend.total(rows)) if rows else "nothing was called"
+    body += ["## Cost of this round", "", cost, ""]
     out.write_text("\n".join(body))
-    board_append(cfg, "Results", f"{utcnow()} devils: round of {len(devils)} on \"{brief[:80]}\" -> {out.name}")
+    board_post(cfg, "Results", "devils", f"round of {len(devils)} on \"{brief[:80]}\" -> {out.name} (cost: {cost})")
+    spend.enforce(cfg, None)  # this round may be what reaches the team's cap
     return out

@@ -318,8 +318,13 @@ What each runner reports, in the form Conclave starts it:
 `status` are only what the API would have charged. Leave the cap off, or use it to limit how much of the
 subscription the team may use: a `budget_tokens`, or a `budget_usd` in those API-equivalent dollars.
 
-A session that is killed at its time limit before it prints a result is recorded as unknown too. Devils rounds and
-the Dean's own session are not counted.
+A session that is killed at its time limit before it prints a result is recorded as unknown too.
+
+**Devils are counted too.** Each Devil's answer goes into the same ledger and into the team's total and cap
+(`status` shows their share). A Devil called over an API is recorded in tokens, as the API reports them; a
+dollar figure is recorded only when the response states one (OpenRouter does), because Conclave has no price
+list. A `claude` Devil reports USD, a `codex` Devil tokens. When the team's cap is used up, `conclave devils`
+refuses to start a round. The Dean's own session is not counted.
 
 ## Working with people and compute outside the team
 
@@ -412,7 +417,7 @@ Cardinals run unattended **with full permissions in their worktree** (`claude --
 possible, and it also means they can run any command your user can. **Run Conclaves in a container, VM or
 cloud sandbox** unless you trust the repo and the lanes. Keep secrets out of the box. If you pay per token,
 set a [spend cap](#budgets): Conclave pauses the team when it is reached, for the lanes whose runner reports its spend (`claude` in USD,
-`codex` in tokens). It checks between sessions and cannot see the other runners, the Devils or the Dean, so keep
+`codex` in tokens) and for the Devils. It checks between sessions and cannot see the other runners or the Dean, so keep
 a spending limit on your provider dashboards as the hard stop. Devils that run on an agent CLI are started
 read-only.
 
@@ -422,7 +427,7 @@ read-only.
 tests that use a stand-in agent (`python -m unittest discover tests`), and were checked end to end with real
 Claude Code Cardinals and OpenRouter Devils. Cost tracking per Cardinal with a budget pause is in (USD for
 `claude`, tokens for `codex`; the other runners are recorded as unknown). Next up: a live web view of the board,
-spend for the remaining runners and the Devils, and first-class Daytona/Modal backends. Issues and PRs are welcome.
+spend for the remaining runners, and first-class Daytona/Modal backends. Issues and PRs are welcome.
 
 ## License
 

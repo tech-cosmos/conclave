@@ -202,6 +202,9 @@ budget_tokens = 3000000  # optional, per Cardinal: the same in tokens
   what the API would have charged, and by default it stops nothing. If the Pope wants to limit how much of the
   subscription the team uses, ask them for a number and set it as `budget_tokens`, or as `budget_usd` in
   those API-equivalent dollars.
+- Devils rounds are in the same ledger and count toward the team's cap: tokens for API Devils (USD only where
+  the provider's response states a cost, as OpenRouter's does), USD for a `claude` Devil, tokens for `codex`.
+  With the team's cap used up, `conclave devils` refuses to run.
 - Token counts are not comparable across runners (Claude Code's include cache reads), so use `budget_tokens`
   per Cardinal rather than for a mixed team.
 

@@ -670,6 +670,46 @@ class SpendTests(unittest.TestCase):
         self.assertEqual(len(board_section(cfg, "Pings")), 1)
         self.assertIn("**Spent:** $1.20 of $1.00 (120%)", (Path(cli(root, "report").stdout.strip())).read_text())
 
+    def test_devils_are_counted_in_the_teams_spend_and_stopped_by_its_cap(self):
+        from conclave import devils, providers, spend
+        cfg = self.unit_cfg()
+        replies = {
+            "https://openrouter.ai/api/v1/chat/completions": {
+                "choices": [{"message": {"content": "try a bloom filter"}}],
+                "usage": {"prompt_tokens": 900, "completion_tokens": 100, "total_tokens": 1000, "cost": 0.012}},
+            "https://example.com/anthropic/v1/messages": {
+                "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 40, "output_tokens": 2}},
+        }
+        real = providers._post
+        providers._post = lambda url, headers, body, timeout: replies[url]
+        os.environ.update(TEST_ROUTER_KEY="k", TEST_GLM_KEY="k")
+        try:
+            text, use = providers.chat_usage(cfg.providers["glm"], "glm-4.6", "s", "u")
+            self.assertEqual((text, use["usd"], use["tokens"]), ("ok", None, 42))  # no price list: tokens only
+            out = devils.round_(cfg, "stuck at 48 ms", only=["skeptic"])
+            self.assertIn("try a bloom filter", out.read_text())
+            self.assertIn("## Cost of this round", out.read_text())
+            s = spend.summary(cfg)
+            self.assertEqual((s["devils"]["usd"], s["devils"]["tokens"], s["team"]["usd"]), (0.012, 1000, 0.012))
+            self.assertNotIn("skeptic", s["lanes"])  # a Devil is not a lane
+            self.assertIn("cost: $0.01", board_section(cfg, "Results")[-1])
+            status = cli(self.tmp / "repo", "status").stdout
+            self.assertIn("of which Devils, 1 answer(s): $0.01", status)
+            toml = self.tmp / "repo/conclave.toml"
+            toml.write_text(toml.read_text().replace('done_when = "fast"', 'done_when = "fast"\nbudget_usd = 0.01'))
+            capped = config.load(self.tmp / "repo")
+            with self.assertRaises(config.ConfigError):  # the cap is used up: no new round
+                devils.round_(capped, "one more", only=["skeptic"])
+            self.assertEqual(spend.summary(capped)["devils"]["sessions"], 1)
+        finally:
+            providers._post = real
+        claude_devil = config.Member(name="c", role="devil", runner="claude")
+        use = runners.usage_text(claude_devil, '{"type":"result","result":"answer","total_cost_usd":0.3,'
+                                               '"modelUsage":{"m":{"inputTokens":10,"outputTokens":5}}}')
+        self.assertEqual((use["usd"], use["tokens"]), (0.3, 15))
+        argv, _ = runners.build(cfg, claude_devil, "P", mode="advise")
+        self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+
     def test_a_runner_that_reports_nothing_is_unknown_never_zero(self):
         runner = f'runner = "custom"\ncommand = ["{self.tmp}/bin/agent.sh", "{{prompt}}"]'
         root, env = self.loop_repo(runner, team="budget_usd = 0.01", lane="budget_usd = 0.01", loop="max_sessions = 2")

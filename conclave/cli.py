@@ -610,6 +610,7 @@ def status_data(cfg: Config, all_: bool = False) -> dict:
         **money["team"], "budget_usd": cfg.budget_usd or None, "budget_tokens": cfg.budget_tokens or None,
         "warn_at": cfg.budget_warn_at, "text": spend.describe(money["team"], cfg.budget_usd, cfg.budget_tokens),
         "unknown_lanes": [n for n, t in money["lanes"].items() if t["unknown_sessions"]],
+        "devils": {**money["devils"], "text": spend.describe(money["devils"])},  # already inside the totals above
     }
     for c in cfg.cardinals:
         is_retired = retired(cfg, c.name)
@@ -721,6 +722,8 @@ def cmd_status(cfg: Config, a: argparse.Namespace) -> int:
                default=0)
     col = "r" if used >= 1 else "y" if sp["warn_at"] and used >= sp["warn_at"] else "x"
     say(f"{{b}}Team spend{{x}}: {{{col}}}{sp['text']}{{x}}"
+        + (f"  {{d}}(of which Devils, {sp['devils']['sessions']} answer(s): {sp['devils']['text']}){{x}}"
+           if sp["devils"]["sessions"] else "")
         + (f"  {{d}}(cost unknown for: {', '.join(sp['unknown_lanes'])}){{x}}" if sp["unknown_lanes"] else "")
         + ("" if sp["budget_usd"] or sp["budget_tokens"] else "  {d}(no cap set){x}"))
     if d["asks"]:
@@ -837,6 +840,8 @@ def watch_report(cfg: Config) -> tuple[str, str]:
             ("Provider spend", [spend.ledger_text(r) for r in d["providers"]])):
         if rows:
             lines += ["", f"## {title}", "", *[f"- {r.strip()}" for r in rows]]
+    if d["spend"]["devils"]["sessions"]:
+        lines += ["", "## Devils spend (included in the team's)", "", d["spend"]["devils"]["text"]]
     lines += ["", "## Team spend", "", d["spend"]["text"]
               + (f" (cost unknown for: {', '.join(d['spend']['unknown_lanes'])})" if d["spend"]["unknown_lanes"] else "")]
     summary = ", ".join(f"{n} {s}" for s, n in sorted(counts.items())) or "no lanes"
@@ -959,6 +964,8 @@ def write_report(cfg: Config, dest: Path | None) -> Path:
     rounds = sorted((cfg.workdir / "devils").glob("*.md"))
     if rounds:
         lines += ["## Devils rounds", "", *[f"- {r.name}" for r in rounds], ""]
+        if money["devils"]["sessions"]:
+            lines += [f"Devils spend (included in the total above): {spend.describe(money['devils'])}", ""]
     text = "\n".join(lines)
     out = cfg.workdir / "REPORT.md"
     out.write_text(text)

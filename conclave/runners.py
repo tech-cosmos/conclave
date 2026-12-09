@@ -39,11 +39,15 @@ CODEX_TOKENS_RE = re.compile(r"^tokens used\r?\n([\d,]+)[ \t]*\r?$", re.M)
 
 def usage(m: Member, log: Path) -> dict:
     """{"usd": float | None, "tokens": int | None, "detail": {...}} read from a session log. None = not reported."""
-    out: dict = {"usd": None, "tokens": None, "detail": {}}
     try:
-        text = log.read_text(errors="replace")
+        return usage_text(m, log.read_text(errors="replace"))
     except OSError:
-        return out
+        return {"usd": None, "tokens": None, "detail": {}}
+
+
+def usage_text(m: Member, text: str) -> dict:
+    """The same, from output already in hand (a Devil's answer)."""
+    out: dict = {"usd": None, "tokens": None, "detail": {}}
     if m.runner == "claude":
         results = []
         for ln in text.splitlines():
@@ -107,7 +111,8 @@ def build(cfg: Config, m: Member, prompt: str, mode: str = "work") -> tuple[list
         if work:
             argv += ["--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]
         else:
-            argv += ["--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch", "--output-format", "text"]
+            # json: one object with the answer (`result`) and what it cost; devils.ask_one unwraps it
+            argv += ["--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch", "--output-format", "json"]
         if model:
             argv += ["--model", model]
     elif r == "codex":

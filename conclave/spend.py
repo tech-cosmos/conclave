@@ -2,6 +2,7 @@
 
 .conclave/spend.jsonl      one line per finished session, appended by that lane's loop:
                            {at, lane, session, runner, model, usd, tokens, detail, log}
+                           and one per Devil called in a round, with role = "devil"
 .conclave/run/budget.json  the warnings and pauses already announced, so each reaches the Pope once
 
 `usd` and `tokens` are what the runner itself printed (`runners.usage`). A runner that prints neither leaves
@@ -44,6 +45,16 @@ def record(cfg: Config, m: Member, session: int, log: Path) -> dict:
     return row
 
 
+def record_devil(cfg: Config, d: Member, round_file: str, use: dict) -> dict:
+    """Appends what one Devil's answer cost. It counts toward the team's total and the team's cap."""
+    row = {"at": utcnow(), "lane": d.name, "role": "devil", "session": round_file, "runner": d.runner, "model": d.model,
+           "usd": use["usd"], "tokens": use["tokens"], "detail": use["detail"], "log": round_file}
+    with board_lock(cfg):
+        with open(ledger_path(cfg), "a") as f:
+            f.write(json.dumps(row) + "\n")
+    return row
+
+
 def entries(cfg: Config) -> list[dict]:
     try:
         with board_lock(cfg):
@@ -73,10 +84,14 @@ def total(rows: list[dict]) -> dict:
 
 
 def summary(cfg: Config) -> dict:
-    """{"team": total, "lanes": {name: total}} for every lane in the ledger or in conclave.toml."""
-    rows = entries(cfg)
+    """{"team": total, "lanes": {name: total}, "devils": total}. `team` is everything: every Cardinal session and
+    every Devil's answer. `lanes` has every lane in the ledger or in conclave.toml."""
+    every = entries(cfg)
+    devils = [r for r in every if r.get("role") == "devil"]
+    rows = [r for r in every if r.get("role") != "devil"]
     names = dict.fromkeys([c.name for c in cfg.cardinals] + [r["lane"] for r in rows])
-    return {"team": total(rows), "lanes": {n: total([r for r in rows if r["lane"] == n]) for n in names}}
+    return {"team": total(every), "lanes": {n: total([r for r in rows if r["lane"] == n]) for n in names},
+            "devils": total(devils)}
 
 
 def money(v: float) -> str:
@@ -138,8 +153,8 @@ def _key(scope: str, unit: str) -> str:
     return ("" if scope == "team" else "the lane's ") + ("budget_usd" if unit == "usd" else "budget_tokens")
 
 
-def enforce(cfg: Config, name: str) -> str | None:
-    """Checks lane `name`'s budget and the team's. At a limit it sets the stop flag (the lane's, or the team's)
+def enforce(cfg: Config, name: str | None) -> str | None:
+    """Checks lane `name`'s budget and the team's (only the team's when name is None: a Devils round). At a limit it sets the stop flag (the lane's, or the team's)
     and returns the reason; at the warning mark it only tells the Pope. Each event is announced once per limit,
     on the board (Pings) and through `[pope] notify`."""
     s = summary(cfg)

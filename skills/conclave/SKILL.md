@@ -77,7 +77,7 @@ every branch is pushed, then give a short summary and the report path.
   `conclave wait ...`; many fast exits in `status --health` mean it is polling instead.
 - `status` says `stalled` or `dead` when a loop stopped moving: `conclave start <name>` restarts or wakes it.
   `auth failed` or `usage limit` name why sessions exit in seconds; the loop backs off, longer each time.
-- Money: `status` shows each lane's spend and the team's total (`unknown` means that runner does not report
+- Money: `status` shows each lane's spend and the team's total, Devils rounds included (`unknown` means that runner does not report
   it, not that it was free; on a subscription login the dollars are API-equivalent, not a bill). Nothing is
   paused for money unless the Pope asked for a cap (`budget_usd` / `budget_tokens`; on a subscription, ask
   how much of it the team may use). With a cap, at 80% the Pope gets a warning; at the limit the loop
