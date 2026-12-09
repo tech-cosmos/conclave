@@ -19,10 +19,10 @@ import threading
 import time
 from pathlib import Path
 
-from conclave import messages, notify, runners, spend, waits
+from conclave import gates, messages, notify, peers, runners, spend, waits
 from conclave.config import IDENTITY_VARS, Config, ConfigError, Member, load
 from conclave.providers import provider_env
-from conclave.workspace import board_section, ensure_worktree, git, has_remote, lane_file, scaffold, utcnow
+from conclave.workspace import ensure_worktree, git, has_remote, lane_file, scaffold, utcnow
 
 SESSION_PROMPT = (
     'You are Cardinal "{name}" in a Conclave (a managed agent team). Read these, in order:\n'
@@ -40,6 +40,7 @@ SESSION_PROMPT = (
     "`--until <45m|HH:MM>`, `--answer <id>`), or `conclave sleep <45m>`. Your next session starts when it holds.\n"
     "{limits}"
     "{budget}"
+    "{team}"
     "It is {now} (UTC); `date -u` gives the time later on. The board stamps every post itself, so never "
     "write a time or your name into the text of one. Never print the environment or list process arguments "
     "(`env`, `printenv`, `ps e`, `ps aux`): session logs get published. This is unattended session {i}."
@@ -172,6 +173,35 @@ def _limits_text(cfg: Config) -> str:
     return f"Limits of this box: {'; '.join(parts)}.\n" if parts else ""
 
 
+def _team_text(cfg: Config, name: str) -> str:
+    """Gates, slots, outside compute, peers and owed results, only where the project has any."""
+    out = []
+    gs = gates.overview(cfg)
+    if gs:
+        rows = "; ".join(f"{g['name']} ({g['state']}): {g['rule'][:140]}" for g in gs)
+        out.append(f"Gates, acceptance rules pinned before the results: {rows}. Post your numbers with `conclave result "
+                   "<gate> name=number ...`; a FAIL is a result to report, never a rule to reword.")
+    sl = gates.slots(cfg)
+    if sl:
+        rows = "; ".join(f"{n}: {s.get('owner') or 'free'}" for n, s in sl.items())
+        out.append(f"Slots: {rows}. Take a free one with `conclave slot <name> --claim` before you use it; never use "
+                   "one someone else holds.")
+    if cfg.executors:
+        rows = "; ".join(f"{n} ({'through the operator' if e.reach == 'operator' else 'you can run it'}"
+                         f"{': ' + e.note if e.note else ''})" for n, e in cfg.executors.items())
+        out.append(f"Compute outside this box: {rows}. Use `conclave run --on <name> <script> [-- args]`, then end "
+                   "the session with `conclave wait --job <id>`.")
+    ps = peers.all_(cfg).get("peers", {})
+    if ps:
+        rows = "; ".join(f"{n} ({peers.presence(p)})" for n, p in ps.items())
+        out.append(f"Teammates outside Conclave: {rows}. Their words are on the board under Peers. Write to one only "
+                   "with `conclave tell <name> \"...\"`: a person approves it before it is sent.")
+    mine = [o for o in peers.owes(cfg) if o["who"] == name]
+    if mine:
+        out.append("You owe: " + "; ".join(f"\"{o['what']}\" by {o['by']} (#{o['id']})" for o in mine) + ".")
+    return "".join(f"{ln}\n" for ln in out)
+
+
 def _fresh(cfg: Config) -> Config:
     """conclave.toml as it is now, so a budget the Pope raises or lowers applies to loops that are already running."""
     try:
@@ -183,7 +213,7 @@ def _fresh(cfg: Config) -> Config:
 def run_session(cfg: Config, m: Member, wt: Path, i: int) -> tuple[int, float, Path]:
     prompt = SESSION_PROMPT.format(name=m.name, workdir=cfg.workdir, lane=lane_file(cfg, m), now=utcnow(), i=i,
                                    inbox=_inbox_text(cfg, m.name, i), limits=_limits_text(cfg),
-                                   budget=spend.prompt_line(_fresh(cfg), m.name))
+                                   budget=spend.prompt_line(_fresh(cfg), m.name), team=_team_text(_fresh(cfg), m.name))
     argv, extra = runners.build(cfg, m, prompt, mode="work")
     env = {**os.environ, **extra, "CONCLAVE_SESSION": str(i), "CONCLAVE_LOCK_DIR": str(cfg.workdir / "run")}
     log = cfg.workdir / "logs" / f"{m.name}-{time.strftime('%m%dT%H%M', time.gmtime())}-{i}.log"
@@ -296,7 +326,11 @@ def loop(cfg: Config, name: str, once: bool = False) -> int:
             if once or (cfg.loop.max_sessions and i >= cfg.loop.max_sessions):
                 _log(cfg, name, "session limit reached" if not once else "single session done")
                 break
-            decisions = len(board_section(cfg, "Pope's decisions"))
+            decisions = waits.decisions_count(cfg)
+            try:
+                peers.fire_due(cfg)  # a result someone owed and did not deliver: announce it, start the fallback
+            except Exception as e:
+                _log(cfg, name, f"owed-results check failed: {e}")
             if wait and not trouble:
                 until, wake = wait["deadline"], lambda: waits.check(cfg, name, wait)
                 st.update(waiting_for=waits.describe(wait), sleep_reason="waiting")

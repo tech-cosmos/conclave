@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from conclave import messages
+from conclave import jobs, messages, registry
 from conclave.config import Config, ConfigError
 from conclave.workspace import board_entries, board_section, utcnow
 
@@ -84,19 +84,24 @@ def path(cfg: Config, name: str) -> Path:
 
 def register(cfg: Config, name: str, *, files: list[str] = (), board: str | None = None,
              lock_free: str | None = None, until: float | None = None, answer: int | None = None,
-             max_s: int | None = None) -> dict:
+             max_s: int | None = None, job: int | None = None, gate: str | None = None) -> dict:
     if board:
         try:
             re.compile(board)
         except re.error as e:
             raise ConfigError(f"--board-line {board!r} is not a regular expression: {e}") from e
-    if not (files or board or lock_free or until or answer):
-        raise ConfigError("wait for what? Give --file, --board-line, --lock-free, --until or --answer.")
+    if job:
+        jobs.get(cfg, job)
+    if gate and gate not in registry.read(cfg, "gates").get("gates", {}):
+        raise ConfigError(f"no gate {gate!r}")
+    if not (files or board or lock_free or until or answer or job or gate):
+        raise ConfigError("wait for what? Give --file, --board-line, --lock-free, --until, --answer, --job or --gate.")
     cap = cfg.loop.max_wait_min * 60
     now = time.time()
     w = {"registered": now, "since": utcnow(), "files": [str(Path(f).expanduser().resolve()) for f in files],
-         "board": board, "lock_free": lock_free, "until": until, "answer": answer,
-         "deadline": now + min(max_s or cap, cap), "decisions": len(board_section(cfg, "Pope's decisions")),
+         "board": board, "lock_free": lock_free, "until": until, "answer": answer, "job": job, "gate": gate,
+         "gate_results": _gate_results(cfg, gate) if gate else 0,
+         "deadline": now + min(max_s or cap, cap), "decisions": decisions_count(cfg),
          "known": [e["id"] for e in board_entries(cfg)] if board else []}  # only lines posted from now on count
     path(cfg, name).parent.mkdir(parents=True, exist_ok=True)
     path(cfg, name).write_text(json.dumps(w))
@@ -122,17 +127,30 @@ def describe(w: dict) -> str:
         parts.append(f"lock {w['lock_free']} to be free")
     if w.get("answer"):
         parts.append(f"an answer to question #{w['answer']}")
+    if w.get("job"):
+        parts.append(f"job #{w['job']} to finish")
+    if w.get("gate"):
+        parts.append(f"a new result for gate {w['gate']}")
     if w.get("until"):
         parts.append(f"{stamp(w['until'])}")
     return " or ".join(parts) or "nothing"
+
+
+def _gate_results(cfg: Config, gate: str) -> int:
+    return len(registry.read(cfg, "gates").get("gates", {}).get(gate, {}).get("results", []))
+
+
+def decisions_count(cfg: Config) -> int:
+    """Lines that steer everyone: the Pope's decisions and the operator's channel. A new one ends any sleep."""
+    return len(board_section(cfg, "Pope's decisions")) + len(board_section(cfg, "Operator"))
 
 
 def nudge(cfg: Config, name: str, decisions: int) -> str | None:
     """Things that end any sleep early: something new the lane has to read."""
     if any(m["delivered"] is None for m in messages.inbox(messages.all_(cfg), name)):
         return "a message arrived"
-    if len(board_section(cfg, "Pope's decisions")) > decisions:
-        return "a new Pope's decision"
+    if decisions_count(cfg) > decisions:
+        return "a new decision from the Pope or the operator"
     return None
 
 
@@ -151,6 +169,12 @@ def check(cfg: Config, name: str, w: dict) -> str | None:
     if w.get("answer"):
         if any(m["id"] == w["answer"] and m["answer"] is not None for m in messages.all_(cfg)):
             return f"question #{w['answer']} was answered"
+    if w.get("job"):
+        state = next((j["state"] for j in jobs.all_(cfg) if j["id"] == w["job"]), "gone")
+        if state not in jobs.OPEN:
+            return f"job #{w['job']} is {state}"
+    if w.get("gate") and _gate_results(cfg, w["gate"]) > w.get("gate_results", 0):
+        return f"gate {w['gate']} has a new result"
     if w.get("board"):
         rx, known = re.compile(w["board"]), set(w.get("known", []))
         for e in board_entries(cfg):

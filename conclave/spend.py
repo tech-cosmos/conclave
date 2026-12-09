@@ -18,7 +18,7 @@ import json
 import os
 from pathlib import Path
 
-from conclave import notify, runners
+from conclave import notify, registry, runners
 from conclave.config import Config, Member
 from conclave.workspace import board_lock, utcnow
 
@@ -207,3 +207,72 @@ def prompt_line(cfg: Config, name: str) -> str:
     return (f"Budget: {'; '.join(parts)}. When a budget is reached your loop starts no new session until the Pope "
             "raises it, so end every session with STATE and notes complete, and do not spend on work your lane "
             "does not need. Raising a budget is the Pope's decision alone (`conclave ask`).\n")
+
+
+# ---------------------------------------------------------------- money spent outside Cardinal sessions
+
+def ledger_add(cfg: Config, provider: str, amount: float, owner: str, job: str | None, note: str, by: str) -> dict:
+    """Records money spent with a provider (GPU hours, another person's account). With a job id the entry
+    replaces the earlier one for that job, so reporting a job twice corrects it and never counts it twice."""
+    provider, owner = provider.lower(), owner.lower()
+
+    def fn(d: dict) -> dict:
+        rows = d.setdefault("entries", [])
+        old = next((r for r in rows if job and r["job"] == job and r["provider"] == provider and r["owner"] == owner), None)
+        row = {"provider": provider, "owner": owner, "usd": amount, "job": job, "note": " ".join(note.split()),
+               "by": by, "at": utcnow(), "replaced": old["usd"] if old else None}
+        if old:
+            rows[rows.index(old)] = row
+        else:
+            rows.append(row)
+        return row
+    row = registry.change(cfg, "ledger", fn)
+    _ledger_warn(cfg, provider, owner)
+    return row
+
+
+def _cap(cfg: Config, provider: str, owner: str) -> float:
+    return cfg.caps.get(f"{provider}:{owner}") or (cfg.caps.get(provider, 0) if owner == "us" else 0)
+
+
+def ledger(cfg: Config) -> list[dict]:
+    """One row per provider and owner: {provider, owner, usd, cap, left, entries}. Caps are opt-in ([caps])."""
+    rows = registry.read(cfg, "ledger").get("entries", [])
+    keys = dict.fromkeys([(r["provider"], r["owner"]) for r in rows]
+                         + [tuple(k.split(":", 1)) if ":" in k else (k, "us") for k in cfg.caps])
+    out = []
+    for provider, owner in keys:
+        mine = [r for r in rows if (r["provider"], r["owner"]) == (provider, owner)]
+        usd, cap = round(sum(r["usd"] for r in mine), 2), _cap(cfg, provider, owner)
+        out.append({"provider": provider, "owner": owner, "usd": usd, "cap": cap or None,
+                    "left": round(cap - usd, 2) if cap else None, "entries": len(mine)})
+    return out
+
+
+def ledger_text(row: dict) -> str:
+    s = f"{row['provider']} ({row['owner']}): {money(row['usd'])}"
+    if row["cap"]:
+        s += f" of {money(row['cap'])}, " + (f"{money(row['left'])} left" if row["left"] >= 0 else
+                                               f"{money(-row['left'])} OVER")
+    return s
+
+
+def _ledger_warn(cfg: Config, provider: str, owner: str) -> None:
+    """Tells the Pope once when a provider's cap is nearly used, and once when it is passed. A cap on outside
+    spend cannot stop anything by itself: it is there so nobody has to keep the sum in their head."""
+    row = next((r for r in ledger(cfg) if (r["provider"], r["owner"]) == (provider, owner)), None)
+    if not row or not row["cap"]:
+        return
+    level = "over" if row["usd"] >= row["cap"] else "near" if cfg.budget_warn_at and row["usd"] >= row["cap"] * cfg.budget_warn_at else None
+    if not level:
+        return
+    key = f"{provider}:{owner}:{row['cap']}"
+
+    def fn(d: dict) -> bool:
+        had = d.setdefault("warned", {})
+        if had.get(key) == level or (had.get(key) == "over" and level == "near"):
+            return False
+        had[key] = level
+        return True
+    if registry.change(cfg, "ledger", fn):
+        notify.ping(cfg, ("cap passed: " if level == "over" else "cap nearly used: ") + ledger_text(row), "conclave")

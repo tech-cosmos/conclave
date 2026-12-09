@@ -63,6 +63,25 @@ Every check-in (or when the Pope asks "How's the Conclave?"):
   A cap that is reached pauses the lane, or every lane, by itself: `status` says `paused, budget: ...` and
   the Pope is told. Setting or raising a cap is the Pope's decision: ask, and after their yes edit
   conclave.toml and `conclave start`.
+- **Pin the rule before the result.** For every decision that numbers will settle, write the acceptance
+  rule first: `conclave gate <name> --rule "..." --check "dev3 >= 0.80 and min_area >= 0"`. Lanes post
+  `conclave result <gate> ...` and `status` shows PASS or FAIL. A rule is never edited; `--amend` adds a
+  visible new version, which is the Pope's call once results are in.
+- **Work handed to someone else gets a deadline and a fallback**, kept in the project and checked by
+  every loop: `conclave owe <who> "<result>" --by <when> --else "<what we do instead>" [--else-tell <lane>]`.
+  `conclave owe done <id>` when it arrives.
+- **Teammates outside Conclave** are peers: `conclave peer add <name> [--github owner/repo --issues 6,8
+  --login <gh-user> --post]`. Their issue comments land on the board under Peers (`conclave peer sync`,
+  and every `watch` cycle). Record what you learn about them: `conclave peer set <name> --status
+  limited --until 12h --quiet-until 6h`. Messages for them (`conclave tell <peer> "..."`) wait in the
+  outbox: **only the Pope or the operator posts them** (`conclave peer send <id>`). Never post to
+  GitHub for the team any other way.
+- **Scarce places** (one submission per track): `conclave slot <name> --owner <who> --branch <b>
+  --status "..."`; lanes `--claim`. **Compute outside the box**: executors in conclave.toml,
+  `conclave run --on <name> <script>`, `conclave jobs`. **Money spent with providers** (GPU hours, a
+  teammate's account): `conclave spend <provider> <amount> [--owner <peer>] [--job <id>]`.
+- The operator (a person or session steering for the Pope) posts with `--as operator`, in its own board
+  section (`conclave board operator "..."`). `conclave decisions` lists who decided what and when.
 - Stuck (no gain in 2-3 sessions across lanes)? **Call the Devils**: write a brief with real numbers
   from the STATE files (never from memory) and run `conclave devils -f brief.md`. Read the answers,
   keep the ideas that survive a cheap test, and put them into lane files.

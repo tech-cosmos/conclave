@@ -12,7 +12,8 @@ import sys
 import time
 from pathlib import Path
 
-from conclave import __version__, devils, loop, messages, notify, runners, scan, spend, waits
+from conclave import (__version__, devils, gates, jobs, loop, messages, notify, peers, registry, runners, scan, spend,
+                      waits)
 from conclave.config import CONFIG_NAME, NAME_RE, ConfigError, Config, find_root, load, parse_env
 from conclave.providers import ProviderError, chat
 from conclave.workspace import (BOARD_SECTIONS, LANE_PLACEHOLDER, board_entries, board_new, board_post, board_section,
@@ -650,6 +651,14 @@ def status_data(cfg: Config, all_: bool = False) -> dict:
     out["asks"] = messages.open_asks(msgs)
     out["messages"] = [m for m in msgs if m["kind"] == "tell" and not m["acked"]]
     out["locks"] = loop.lock_queue(cfg)
+    out["gates"] = [{k: v for k, v in g.items() if k != "versions"} for g in gates.overview(cfg)]
+    out["slots"] = gates.slots(cfg)
+    out["peers"] = {n: {**{k: v for k, v in p.items() if k != "seen"}, "presence": peers.presence(p)}
+                    for n, p in peers.all_(cfg).get("peers", {}).items()}
+    out["owes"] = peers.owes(cfg)
+    out["outbox"] = peers.outbox(cfg)
+    out["jobs"] = [j for j in jobs.all_(cfg) if j["state"] in jobs.OPEN]
+    out["providers"] = spend.ledger(cfg)
     out["claims"] = board_section(cfg, "Claims")
     out["requests"] = board_section(cfg, "Requests")
     out["pings"] = board_section(cfg, "Pings")[-3:]
@@ -723,6 +732,34 @@ def cmd_status(cfg: Config, a: argparse.Namespace) -> int:
         for m in d["messages"]:
             seen = f"delivered in session {m['delivered']}" if m["delivered"] is not None else "not delivered yet"
             say(f"  #{m['id']} {m['from']} -> {m['to']} ({seen}): {m['text'][:140]}")
+    if d["gates"]:
+        say("{b}Gates{x}  {d}(rules pinned before the results){x}")
+        for g in d["gates"]:
+            say(_gate_line(g))
+    if d["slots"]:
+        say("{b}Slots{x}")
+        for name, s in d["slots"].items():
+            say(f"  {name}: {_slot_text(s)}")
+    if d["peers"]:
+        say("{b}Peers{x}")
+        for name, p in d["peers"].items():
+            say(f"  {name}: {_peer_text(p)}")
+    if d["owes"]:
+        say("{b}Owed{x}")
+        for o in d["owes"]:
+            say("  " + _owe_text(o))
+    if d["outbox"]:
+        say("{b}Outbox{x}  {d}(for peers; nothing is posted until: conclave peer send <id>){x}")
+        for o in d["outbox"]:
+            say(f"  #{o['id']} {o['from']} -> {o['to']} ({o['repo']}#{o['issue']}): {o['text'][:140]}")
+    if d["jobs"]:
+        say("{b}Jobs{x}")
+        for j in d["jobs"]:
+            say(("  {y}" if j["state"] == "requested" and j["reach"] == "operator" else "  ") + jobs.describe(j) + "{x}")
+    if d["providers"]:
+        say("{b}Provider spend{x}  {d}(recorded by hand: conclave spend <provider> <amount>){x}")
+        for r in d["providers"]:
+            say("  " + spend.ledger_text(r))
     if d["locks"]:
         say("{b}Locks{x}")
         for name, rows in d["locks"].items():
@@ -790,6 +827,16 @@ def watch_report(cfg: Config) -> tuple[str, str]:
         lines += ["## Locks", ""]
         lines += [f"- {n}: " + "; ".join(f"{e['who']} {e['state']} {dur(time.time() - e['since_ts'])}" for e in rows)
                   for n, rows in d["locks"].items()]
+    for title, rows in (
+            ("Gates", [_plain(_gate_line(g)) for g in d["gates"]]),
+            ("Peers", [f"{n}: {_peer_text(p)}" for n, p in d["peers"].items()]),
+            ("Owed", [_plain(_owe_text(o)) for o in d["owes"]]),
+            ("Outbox (waiting for your approval)", [f"#{o['id']} {o['from']} -> {o['to']}: {o['text'][:200]}" for o in d["outbox"]]),
+            ("Jobs", [jobs.describe(j) for j in d["jobs"]]),
+            ("Slots", [f"{n}: {_slot_text(s)}" for n, s in d["slots"].items()]),
+            ("Provider spend", [spend.ledger_text(r) for r in d["providers"]])):
+        if rows:
+            lines += ["", f"## {title}", "", *[f"- {r.strip()}" for r in rows]]
     lines += ["", "## Team spend", "", d["spend"]["text"]
               + (f" (cost unknown for: {', '.join(d['spend']['unknown_lanes'])})" if d["spend"]["unknown_lanes"] else "")]
     summary = ", ".join(f"{n} {s}" for s, n in sorted(counts.items())) or "no lanes"
@@ -797,9 +844,33 @@ def watch_report(cfg: Config) -> tuple[str, str]:
         summary += f". Spend: {d['spend']['text']}"
     if trouble:
         summary += f". Trouble: {'; '.join(trouble)}"
+    late = [f"{o['who']} ({o['what'][:40]})" for o in d["owes"] if o["overdue_s"]]
+    if late:
+        summary += f". Overdue: {'; '.join(late)}"
+    failed = [g["name"] for g in d["gates"] if g["state"] == "FAIL"]
+    if failed:
+        summary += f". Gates failing: {', '.join(failed)}"
+    waiting = len(d["outbox"]) + sum(j["state"] == "requested" and j["reach"] == "operator" for j in d["jobs"])
+    if waiting:
+        summary += f". {waiting} outbox message(s) or job request(s) need you"
     if d["asks"]:
         summary += f". {len(d['asks'])} question(s) waiting for you (`conclave asks`)"
     return "\n".join(lines) + "\n", summary
+
+
+def _plain(s: str) -> str:
+    for k in C:
+        s = s.replace("{" + k + "}", "")
+    return s
+
+
+def _steward(cfg: Config) -> None:
+    """What `watch` does each cycle besides reporting: read the peers' comments, act on overdue results."""
+    for step in (peers.sync, peers.fire_due):
+        try:
+            step(cfg)
+        except Exception as e:  # GitHub down, gh logged out: say so and keep watching
+            say(f"{utcnow()} {step.__name__}: {e}")
 
 
 def _watch_pid(cfg: Config) -> int | None:
@@ -841,6 +912,7 @@ def cmd_watch(cfg: Config, a: argparse.Namespace) -> int:
         (cfg.workdir / "run" / "watch.pid").write_text(str(os.getpid()))
     try:
         while True:
+            _steward(cfg)
             text, summary = watch_report(cfg)
             out.write_text(text)
             if a.ping:
@@ -968,7 +1040,8 @@ def cmd_wait(cfg: Config, a: argparse.Namespace) -> int:
     else:
         w = waits.register(
             cfg, name, files=a.file or [], board=a.board_line, lock_free=a.lock_free, answer=a.answer,
-            until=waits.parse_time(a.until) if a.until else None, max_s=waits.parse_duration(a.max) if a.max else None)
+            until=waits.parse_time(a.until) if a.until else None, max_s=waits.parse_duration(a.max) if a.max else None,
+            job=a.job, gate=a.gate)
     print(f"ok: your next session starts when: {waits.describe(w)}. A message for you or a new Pope's decision "
           f"starts it sooner; it starts at {waits.stamp(w['deadline'])} at the latest. Finish your notes and end "
           "this session now.")
@@ -976,12 +1049,29 @@ def cmd_wait(cfg: Config, a: argparse.Namespace) -> int:
 
 
 def _recipient(cfg: Config, to: str) -> str:
-    if to not in ["dean", "pope", "all", *[c.name for c in cfg.cardinals]]:
-        raise ConfigError(f"no one called {to!r} (have: {', '.join(c.name for c in cfg.cardinals)}, dean, pope, all)")
+    known = ["dean", "pope", "operator", "all", *[c.name for c in cfg.cardinals], *peers.names(cfg)]
+    if to not in known:
+        raise ConfigError(f"no one called {to!r} (have: {', '.join(known)})")
     return to
 
 
 def cmd_tell(cfg: Config, a: argparse.Namespace) -> int:
+    if a.to in peers.names(cfg):  # someone outside Conclave: nothing reaches them without a person's say-so
+        who, text = whoami(cfg, a.sender), " ".join(a.text)
+        p = peers.all_(cfg)["peers"][a.to]
+        o = peers.queue(cfg, a.to, who, text, a.issue)
+        if o:
+            say(f"outbox #{o['id']} for {a.to} ({o['repo']}#{o['issue']}): not posted yet. A person approves it with "
+                f"`conclave peer send {o['id']}`.")
+            board_post(cfg, "Peers", who, f"-> {a.to} (outbox #{o['id']}, waiting for approval): {text}")
+        else:
+            m = messages.add(cfg, "tell", who, a.to, text)
+            say(f"#{m['id']} for {a.to}: Conclave cannot reach them, so someone relays it by hand and then runs "
+                f"`conclave ack {m['id']}`. It stays in `conclave status` until then.")
+            board_post(cfg, "Peers", who, f"-> {a.to} (to relay by hand, message #{m['id']}): {text}")
+        if p.get("quiet_until") and p["quiet_until"] > time.time():
+            say(f"  {{y}}{a.to} is not to be contacted until {waits.stamp(p['quiet_until'])}{{x}}: hold it until then.")
+        return 0
     m = messages.add(cfg, "tell", whoami(cfg, a.sender), _recipient(cfg, a.to), " ".join(a.text))
     say(f"#{m['id']} for {m['to']} from {m['from']}: it is in their next session's opening prompt (a sleeping lane "
         f"is woken for it) and stays in `conclave status` until they run `conclave ack {m['id']}`.")
@@ -1027,6 +1117,340 @@ def cmd_answer(cfg: Config, a: argparse.Namespace) -> int:
 def cmd_ack(cfg: Config, a: argparse.Namespace) -> int:
     for i in a.ids:
         messages.ack(cfg, i)
+    return 0
+
+
+# ---------------------------------------------------------------- gates / slots
+
+def cmd_gate(cfg: Config, a: argparse.Namespace) -> int:
+    if a.name and a.rule:
+        g = gates.define(cfg, a.name, a.rule, a.check, whoami(cfg, a.sender), amend=a.amend)
+        v = g["versions"][-1]
+        n = len(g["versions"])
+        say(f"{{g}}gate {a.name}{{x}} {'amended (version ' + str(n) + ', the earlier rule stays on record)' if n > 1 else 'pinned'} "
+            f"{v['at']} by {v['by']}: {v['rule']}")
+        say(f"  judged by Conclave from the numbers: {v['check']}" if v["check"] else
+            "  no --check, so a person judges it: conclave gate " + a.name + " --judge pass|fail --why \"...\"")
+        board_post(cfg, "Pope's decisions" if v["by"] == "pope" else "Operator" if v["by"] == "operator" else "Results",
+                   v["by"], f"gate {a.name} {'AMENDED to' if n > 1 else 'pinned'}: {v['rule']}"
+                   + (f" [check: {v['check']}]" if v["check"] else ""))
+        return 0
+    if a.name and a.judge:
+        r = gates.judge(cfg, a.name, a.judge, a.why or "", whoami(cfg, a.sender), a.result)
+        say(f"gate {a.name}, result {r['n']}: {r['verdict'].upper()} (judged by {r['judged_by']})")
+        board_post(cfg, "Results", r["judged_by"], f"gate {a.name}: {r['verdict'].upper()} for result {r['n']} by "
+                   f"{r['by']} ({gates.numbers(r)})" + (f": {r['why']}" if r["why"] else ""))
+        return 0
+    items = [g for g in gates.overview(cfg) if not a.name or g["name"] == a.name]
+    if a.name and not items:
+        raise ConfigError(f"no gate {a.name!r}. Pin one: conclave gate {a.name} --rule \"...\" [--check \"score >= 0.8\"]")
+    if a.json:
+        print(json.dumps(items, indent=1))
+        return 0
+    for g in items:
+        say(_gate_line(g))
+        if a.name:
+            for i, v in enumerate(g["versions"], 1):
+                say(f"    rule v{i} ({v['at']}, {v['by']}): {v['rule']}" + (f"  [check: {v['check']}]" if v["check"] else ""))
+            for r in registry.read(cfg, "gates")["gates"][a.name]["results"]:
+                say(f"    result {r['n']} ({r['at']}, {r['by']}, rule v{r['version']}): {gates.numbers(r)} -> "
+                    f"{(r['verdict'] or 'not judged').upper()}" + (f" by {r['judged_by']}" if r["judged_by"] else ""))
+    if not items:
+        say("{d}no gates. Pin a rule before the results are in: conclave gate <name> --rule \"...\"{x}")
+    return 0
+
+
+def _gate_line(g: dict) -> str:
+    col = {"PASS": "g", "FAIL": "r"}.get(g["state"], "y")
+    last = g["last"]
+    s = f"  {{b}}{g['name']}{{x}}: {{{col}}}{g['state']}{{x}}"
+    if last:
+        s += f"  {gates.numbers(last)} ({last['by']}, {last['at']})"
+    s += f"  {{d}}rule pinned {g['pinned']} by {g['pinned_by']}: {g['rule'][:160]}{{x}}"
+    if g["amended"]:
+        s += f"  {{y}}rule changed {g['amended']}x, last {g['last_amended']} by {g['amended_by']}{{x}}"
+    if g["stale"]:
+        s += "  {y}(that result was judged under the earlier rule){x}"
+    return s
+
+
+def cmd_result(cfg: Config, a: argparse.Namespace) -> int:
+    who = whoami(cfg, a.sender)
+    r = gates.post(cfg, a.gate, a.values, who)
+    g = next(g for g in gates.overview(cfg) if g["name"] == a.gate)
+    verdict = r["verdict"].upper() if r["verdict"] else "recorded, waits for a person's judgement"
+    print(f"gate {a.gate}: {verdict}. Rule (pinned {g['pinned']} by {g['pinned_by']}"
+          f"{', amended ' + str(g['amended']) + 'x' if g['amended'] else ''}): {g['rule']}")
+    board_post(cfg, "Results", who, f"gate {a.gate}: {verdict} ({gates.numbers(r)}), rule v{r['version']}")
+    if r["verdict"] == "fail":
+        notify.ping(cfg, f"gate {a.gate} FAILED for {who}: {gates.numbers(r)}. Rule: {g['rule']}", "conclave", log=False)
+    return 0
+
+
+def cmd_slot(cfg: Config, a: argparse.Namespace) -> int:
+    changing = a.owner or a.branch or a.status or a.note or a.free or a.claim
+    if a.name and changing:
+        who = whoami(cfg, a.sender)
+        s = gates.slot_set(cfg, a.name, who, owner=a.owner, branch=a.branch, status=a.status, note=a.note,
+                           free=a.free, claim=a.claim, force=a.force)
+        say(f"slot {a.name}: {_slot_text(s)}")
+        board_post(cfg, "Results", who, f"slot {a.name}: {_slot_text(s)}")
+        return 0
+    slots = {k: v for k, v in gates.slots(cfg).items() if not a.name or k == a.name}
+    if a.json:
+        print(json.dumps(slots, indent=1))
+        return 0
+    for name, s in slots.items():
+        say(f"  {{b}}{name}{{x}}: {_slot_text(s)}  {{d}}(set {s['at']} by {s['by']}){{x}}")
+        for h in s["history"] if a.name else []:
+            say(f"    {{d}}before ({h['at']}, {h['by']}): {_slot_text(h)}{{x}}")
+    if not slots:
+        say("{d}no slots. One place per track, judge or machine: conclave slot <name> --owner <who> [--branch b] [--status s]{x}")
+    return 0
+
+
+def _slot_text(s: dict) -> str:
+    return " · ".join(filter(None, [f"owner {s['owner']}" if s.get("owner") else "free",
+                                    f"branch {s['branch']}" if s.get("branch") else "", s.get("status") or "",
+                                    s.get("note") or ""]))
+
+
+# ---------------------------------------------------------------- peers / owed results
+
+def cmd_peer(cfg: Config, a: argparse.Namespace) -> int:
+    act = a.action or "list"
+    if act == "add":
+        issues = [int(n) for n in (a.issues or "").replace("#", "").split(",") if n.strip()]
+        p = peers.add(cfg, a.name, a.github, issues, a.login, a.post, a.note)
+        say(f"{{g}}peer {a.name}{{x}} added" + (f": reading {p['github']} issues {', '.join(map(str, issues))} onto the "
+            f"board (section Peers) at every `conclave peer sync` and `conclave watch` cycle"
+            + ("; messages for them wait in the outbox until you approve each" if a.post else
+               "; nothing is ever posted to GitHub (add --post to queue messages for your approval)")
+            if p["github"] and issues else ". No GitHub bridge: messages for them are relayed by hand."))
+    elif act == "set":
+        if a.status and a.status not in peers.STATUSES:
+            raise ConfigError(f"--status is one of {', '.join(peers.STATUSES)}")
+        issues = [int(n) for n in a.issues.replace("#", "").split(",") if n.strip()] if a.issues else None
+        p = peers.update(cfg, a.name, status=a.status, note=a.note, issues=issues, login=a.login, github=a.github,
+                         until=waits.parse_time(a.until) if a.until else None,
+                         quiet_until=waits.parse_time(a.quiet_until) if a.quiet_until else None,
+                         post=True if a.post else None)
+        say(f"peer {a.name}: {peers.presence(p)}")
+        board_post(cfg, "Peers", whoami(cfg, a.sender), f"{a.name} is {peers.presence(p)}")
+    elif act == "remove":
+        peers.remove(cfg, a.name)
+        say(f"peer {a.name} removed")
+    elif act == "sync":
+        new = peers.sync(cfg, a.name)
+        for name, n, words in new:
+            say(f"  {name} #{n}: {words}")
+        say(f"{len(new)} new comment(s) put on the board" if new else "{d}nothing new{x}")
+    elif act == "outbox":
+        box = peers.outbox(cfg, pending_only=not a.all)
+        for o in box:
+            say(f"  {{b}}#{o['id']}{{x}} {o['from']} -> {o['to']} ({o['repo']}#{o['issue']}, {o['at']}, {o['state']}): {o['text']}")
+        say("Post one with `conclave peer send <id>`, discard with `conclave peer drop <id>`." if box else "{d}outbox is empty{x}")
+    elif act == "send":
+        if os.environ.get("CONCLAVE_SESSION"):
+            raise ConfigError("posting to a peer is a person's decision: the Pope or the operator runs "
+                              "`conclave peer send`, not an agent session. It stays in the outbox.")
+        o = peers.send(cfg, _int(a.name, "an outbox id"), whoami(cfg, a.sender, "pope"), force=a.force)
+        say(f"{{g}}posted{{x}} to {o['repo']}#{o['issue']}: {o['url']}")
+        board_post(cfg, "Peers", o["from"], f"-> {o['to']} (posted to {o['repo']}#{o['issue']}): {o['text']}")
+    elif act == "drop":
+        peers.drop(cfg, _int(a.name, "an outbox id"))
+        say("dropped")
+    else:
+        d = peers.all_(cfg).get("peers", {})
+        if a.json:
+            print(json.dumps(d, indent=1))
+            return 0
+        for name, p in d.items():
+            say(f"  {{b}}{name}{{x}}: {_peer_text(p)}")
+        if not d:
+            say("{d}no peers. A teammate outside Conclave: conclave peer add <name> [--github owner/repo --issues 6,8]{x}")
+    return 0
+
+
+def _int(s: str | None, what: str) -> int:
+    if not s or not s.lstrip("#").isdigit():
+        raise ConfigError(f"give {what} (a number)")
+    return int(s.lstrip("#"))
+
+
+def _peer_text(p: dict) -> str:
+    s = peers.presence(p)
+    if p.get("github"):
+        s += f" · {p['github']} #{', #'.join(map(str, p['issues']))}" if p.get("issues") else f" · {p['github']}"
+        s += f" · last heard {p['last_heard']}" if p.get("last_heard") else " · nothing heard yet"
+    return s
+
+
+def _owe_text(o: dict) -> str:
+    now = time.time()
+    when = (f"{{r}}OVERDUE by {dur(now - o['by_ts'])}{{x}} (was due {o['by']})" if o.get("overdue_s") else
+            f"due {o['by']} (in {dur(o['by_ts'] - now)})") if o["state"] == "open" else o["state"]
+    other = o["else_text"] or (f"run: {o['else_run']}" if o["else_run"] else "none")
+    return f"#{o['id']} {o['who']} owes \"{o['what']}\", {when}; otherwise: {other}"
+
+
+def cmd_owe(cfg: Config, a: argparse.Namespace) -> int:
+    w = a.words
+    if w[:1] in (["done"], ["cancel"]):
+        o = peers.settle(cfg, _int(w[1] if len(w) > 1 else None, "the id from `conclave owe`"),
+                         "done" if w[0] == "done" else "cancelled", " ".join(w[2:]))
+        say(f"#{o['id']} ({o['who']}: {o['what']}): {o['state']}")
+        board_post(cfg, "Results", whoami(cfg, a.sender), f"owed #{o['id']} from {o['who']} ({o['what']}): {o['state']}"
+                   + (f", {o['note']}" if o["note"] else ""))
+        return 0
+    if w[:1] == ["check"]:
+        fired = peers.fire_due(cfg)
+        say(f"{len(fired)} overdue, announced now" if fired else "{d}nothing newly overdue{x}")
+        return 0
+    if w:
+        if len(w) < 2 or not a.by:
+            raise ConfigError("usage: conclave owe <who> \"<the result>\" --by <2h|09:30|2026-12-10T12:00Z> "
+                              "[--else \"<what happens otherwise>\"] [--else-tell <lane>]")
+        if a.else_tell:
+            cfg.cardinal(a.else_tell)
+        o = peers.owe(cfg, w[0], " ".join(w[1:]), waits.parse_time(a.by), whoami(cfg, a.sender), a.otherwise,
+                      a.else_tell, a.else_run)
+        say(_owe_text({**o, "overdue_s": 0}))
+        say("  {d}It is kept in the project, not in this session: every loop and `conclave watch` checks it.{x}")
+        board_post(cfg, "Requests", o["set_by"], f"{o['who']} owes \"{o['what']}\" by {o['by']}"
+                   + (f"; otherwise: {o['else_text']}" if o["else_text"] else "") + f" (owed #{o['id']})")
+        return 0
+    items = peers.owes(cfg, open_only=not a.all)
+    if a.json:
+        print(json.dumps(items, indent=1))
+        return 0
+    for o in items:
+        say("  " + _owe_text(o))
+    if not items:
+        say("{d}nothing owed{x}")
+    return 0
+
+
+# ---------------------------------------------------------------- provider spend / jobs / decisions
+
+def cmd_spend(cfg: Config, a: argparse.Namespace) -> int:
+    if a.provider:
+        if a.amount is None:
+            raise ConfigError("usage: conclave spend <provider> <amount in USD> [--owner us|<peer>] [--job <id>] [--note ...]")
+        row = spend.ledger_add(cfg, a.provider, a.amount, a.owner, a.job, a.note or "", whoami(cfg, a.sender))
+        if row["replaced"] is not None:
+            say(f"{{y}}job {a.job} was already recorded at {spend.money(row['replaced'])}{{x}}: replaced, not added twice")
+    rows = spend.ledger(cfg)
+    team = spend.summary(cfg)["team"]
+    if a.json:
+        print(json.dumps({"providers": rows, "sessions": team}, indent=1))
+        return 0
+    for r in rows:
+        over = r["left"] is not None and r["left"] < 0
+        say(f"  {'{r}' if over else ''}{spend.ledger_text(r)}{'{x}' if over else ''}  {{d}}({r['entries']} entr{'y' if r['entries'] == 1 else 'ies'}){{x}}")
+    if not rows:
+        say("{d}no provider spend recorded: conclave spend <provider> <amount> [--owner us|<peer>] [--job <id>]{x}")
+    say(f"  {{d}}Cardinal sessions (counted by Conclave itself): {spend.describe(team, cfg.budget_usd, cfg.budget_tokens)}{{x}}")
+    return 0
+
+
+def cmd_run(cfg: Config, a: argparse.Namespace) -> int:
+    who = whoami(cfg, a.sender)
+    j = jobs.run(cfg, a.on, a.script, a.args, who, a.note or "")
+    print(jobs.describe(j))
+    if j["state"] == "failed":
+        print(j["detail"])
+        return 1
+    if j["reach"] == "operator":
+        ex = cfg.executors[a.on]
+        notify.ping(cfg, f"job #{j['id']} for {a.on}, requested by {who}: {jobs.describe(j)}. See `conclave job {j['id']}`.",
+                    "conclave", log=False)
+        board_post(cfg, "Requests", who, f"job #{j['id']} needs the operator, on {a.on}: {jobs.describe(j)}"
+                   + (f". {j['note']}" if j["note"] else ""))
+        print(f"You cannot reach {a.on}{' (' + ex.note + ')' if ex.note else ''}: the operator runs it and reports back. "
+              f"Commit and push the script first. To sleep until it is done: conclave wait --job {j['id']}")
+    else:
+        print(f"conclave job {j['id']} --status | --logs | --fetch;  to sleep until it is done: conclave wait --job {j['id']} "
+              "(someone must mark it: conclave job <id> --done)")
+    return 0
+
+
+def cmd_job(cfg: Config, a: argparse.Namespace) -> int:
+    if a.command == "jobs" or a.id is None:
+        items = [j for j in jobs.all_(cfg) if getattr(a, "all", False) or j["state"] in jobs.OPEN]
+        if getattr(a, "json", False):
+            print(json.dumps(items, indent=1))
+            return 0
+        for j in items:
+            say("  " + jobs.describe(j))
+        if not items:
+            say("{d}no open jobs{x}")
+        return 0
+    new = ("submitted" if a.submitted else "running" if a.running else "done" if a.done else
+           "failed" if a.failed is not None else "cancelled" if a.cancel else None)
+    if new:
+        j = jobs.report(cfg, a.id, new, ext_id=a.submitted, results=a.results, detail=a.failed or a.note)
+        say(jobs.describe(j))
+        if new in ("done", "failed"):
+            board_post(cfg, "Results", whoami(cfg, a.sender), f"job #{j['id']} on {j['on']} (for {j['by']}): {new}"
+                       + (f", results: {j['results']}" if j["results"] else "") + (f". {j['detail']}" if j["detail"] else ""))
+        return 0
+    for what in ("status", "logs", "fetch"):
+        if getattr(a, what) not in (None, False):
+            code, out = jobs.ask(cfg, a.id, what, a.fetch if what == "fetch" and a.fetch is not True else None)
+            print(out)
+            return code
+    j = jobs.get(cfg, a.id)
+    say(jobs.describe(j))
+    ex = cfg.executors.get(j["on"])
+    for k in ("script", "args", "branch", "note", "detail", "updated"):
+        if j.get(k):
+            say(f"  {k}: {j[k] if k != 'args' else shlex.join(j[k])}")
+    if ex and j["state"] == "requested":
+        say(f"  {{d}}to run it ({ex.note or 'the lane cannot reach this executor'}): {ex.submit or '(no submit command set)'}{{x}}")
+        say(f"  {{d}}then: conclave job {j['id']} --submitted <its id>, and later --done --results <where> or --failed \"why\"{{x}}")
+    return 0
+
+
+def role_of(cfg: Config, who: str, peer_names: list[str]) -> str:
+    if who in ("pope", "operator", "dean"):
+        return {"pope": "the Pope", "operator": "operator", "dean": "Dean"}[who]
+    if who in peer_names:
+        return "peer"
+    if who in [c.name for c in cfg.cardinals]:
+        return "Cardinal"
+    return "Conclave" if who in ("conclave", "watch") else "?"
+
+
+def cmd_decisions(cfg: Config, a: argparse.Namespace) -> int:
+    """Who decided what, and when: the Pope's decisions, the operator's steering, answers and gate rules, in one list."""
+    names = peers.names(cfg)
+    rows = [{"at": e["at"], "who": e["from"], "kind": "decision" if e["section"] != "Operator" else "steering",
+             "text": e["text"]} for e in board_entries(cfg, archive=True) if e["section"] in ("Pope's decisions", "Operator")]
+    rows += [{"at": m["answered_at"], "who": m["answered_by"], "kind": "answer",
+              "text": f"to {m['from']} asking \"{m['text']}\": {m['answer']}"}
+             for m in messages.all_(cfg) if m["kind"] == "ask" and m["answer"] is not None]
+    for g in gates.overview(cfg):
+        if g["last"] and g["last"]["judged_by"] not in (None, "conclave"):
+            r = g["last"]
+            rows.append({"at": r["at"], "who": r["judged_by"], "kind": "verdict",
+                         "text": f"gate {g['name']}: {r['verdict'].upper()} ({gates.numbers(r)}) {r['why']}"})
+    rows.sort(key=lambda r: (r["at"] or "")[:16])
+    if a.since:
+        t = waits.stamp(waits.parse_time(a.since, past=True))
+        rows = [r for r in rows if (r["at"] or "")[:16] >= t[:16]]
+    if a.by:
+        rows = [r for r in rows if r["who"] == a.by]
+    rows = rows[-a.n:] if a.n else rows
+    for r in rows:
+        r["role"] = role_of(cfg, r["who"], names)
+    if a.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    for r in rows:
+        print(f"{r['at'] or '(no time)':20} {r['who'] + ' (' + r['role'] + ')':22} {r['kind']:9} {r['text']}")
+    if not rows:
+        say("{d}no decisions recorded{x}")
     return 0
 
 
@@ -1194,12 +1618,15 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--lock-free", metavar="NAME", help="nobody holds this lock")
     x.add_argument("--until", metavar="WHEN", help="45m, 2h, or HH:MM (UTC)")
     x.add_argument("--answer", type=int, metavar="ID", help="the Pope answered this question")
+    x.add_argument("--job", type=int, metavar="ID", help="this job (conclave run) is done or failed")
+    x.add_argument("--gate", metavar="NAME", help="a new result is posted for this gate")
     x.add_argument("--max", metavar="DURATION", help="wake anyway after this long (default and cap: loop.max_wait_min)")
     x = s.add_parser("sleep", help="(Cardinals) start the next session after this long, e.g. conclave sleep 45m")
     x.add_argument("duration")
-    x = s.add_parser("tell", help="send one lane (or dean, pope, all) a direct message")
+    x = s.add_parser("tell", help="send one lane (or dean, pope, operator, all, a peer) a direct message")
     x.add_argument("to")
     x.add_argument("text", nargs="+")
+    x.add_argument("--issue", type=int, help="for a peer with a GitHub bridge: which issue the comment goes on")
     as_(x)
     x = s.add_parser("ask", help="put a question in the Pope's queue (and notify them)")
     x.add_argument("text", nargs="+")
@@ -1214,6 +1641,98 @@ def parser() -> argparse.ArgumentParser:
     as_(x)
     x = s.add_parser("ack", help="mark messages as read and acted on")
     x.add_argument("ids", type=int, nargs="+")
+    x = s.add_parser("gate", help="pin an acceptance rule before the results are in; see PASS / FAIL against it",
+                     description="Pin: conclave gate <name> --rule \"...\" [--check \"dev3 >= 0.80 and min_area >= 0\"]. "
+                                 "With --check, Conclave judges each result from its numbers; without, a person does "
+                                 "(--judge). A pinned rule is never edited: --amend adds a visible new version.")
+    x.add_argument("name", nargs="?")
+    x.add_argument("--rule", help="the rule, in words")
+    x.add_argument("--check", metavar="EXPR", help="the same rule as an expression over the result's numbers")
+    x.add_argument("--amend", action="store_true", help="record a changed rule as a new version")
+    x.add_argument("--judge", choices=["pass", "fail"], help="a person's verdict on the latest result (no --check)")
+    x.add_argument("--why", help="with --judge")
+    x.add_argument("--result", type=int, metavar="N", help="with --judge: which result (default: the latest)")
+    x.add_argument("--json", action="store_true")
+    as_(x)
+    x = s.add_parser("result", help="post numbers against a gate: conclave result <gate> dev3=0.82 min_area=0.1")
+    x.add_argument("gate")
+    x.add_argument("values", nargs="+", metavar="name=number")
+    as_(x)
+    x = s.add_parser("slot", help="who holds which scarce place (a track, a judge slot): list, set, claim, free")
+    x.add_argument("name", nargs="?")
+    x.add_argument("--owner")
+    x.add_argument("--branch")
+    x.add_argument("--status")
+    x.add_argument("--note")
+    x.add_argument("--claim", action="store_true", help="take it for yourself; refused if someone else holds it")
+    x.add_argument("--free", action="store_true")
+    x.add_argument("--force", action="store_true", help="reassign a slot someone else holds")
+    x.add_argument("--json", action="store_true")
+    as_(x)
+    x = s.add_parser("peer", help="teammates outside Conclave: presence, their GitHub comments, messages for them",
+                     description="conclave peer [list] | add <name> [--github owner/repo --issues 6,8 --login gh-user "
+                                 "--post] | set <name> [--status active|limited|offline] [--until T] [--quiet-until T] "
+                                 "| sync [name] | outbox | send <id> | drop <id> | remove <name>")
+    x.add_argument("action", nargs="?", choices=["list", "add", "set", "remove", "sync", "outbox", "send", "drop"])
+    x.add_argument("name", nargs="?", help="the peer, or an outbox id for send / drop")
+    x.add_argument("--github", metavar="OWNER/REPO")
+    x.add_argument("--issues", help="comma-separated issue numbers to read (and post to)")
+    x.add_argument("--login", help="their GitHub user: only their comments are read (default: everyone's)")
+    x.add_argument("--post", action="store_true", help="queue messages for them as issue comments, each approved by hand")
+    x.add_argument("--status")
+    x.add_argument("--until", metavar="WHEN", help="when the status ends, e.g. 12h, 22:00, an ISO time")
+    x.add_argument("--quiet-until", metavar="WHEN", help="do not contact them before this")
+    x.add_argument("--note")
+    x.add_argument("--all", action="store_true", help="outbox: sent and dropped ones too")
+    x.add_argument("--force", action="store_true", help="send: even during quiet-until")
+    x.add_argument("--json", action="store_true")
+    as_(x)
+    x = s.add_parser("owe", help="a result someone owes by a time, and what happens if it does not come",
+                     description="conclave owe <who> \"<result>\" --by <when> [--else \"...\"] [--else-tell <lane>] | "
+                                 "conclave owe (list) | conclave owe done <id> [note] | conclave owe cancel <id>")
+    x.add_argument("words", nargs="*")
+    x.add_argument("--by", metavar="WHEN", help="2h, 09:30 (UTC) or 2026-12-10T12:00Z")
+    x.add_argument("--else", dest="otherwise", metavar="TEXT", help="announced on the board and to the Pope when overdue")
+    x.add_argument("--else-tell", metavar="LANE", help="also send that to this lane as a message (it wakes for it)")
+    x.add_argument("--else-run", metavar="CMD", help="also start this command (only if [pope] else_run = true)")
+    x.add_argument("--all", action="store_true")
+    x.add_argument("--json", action="store_true")
+    as_(x)
+    x = s.add_parser("spend", help="money spent with a provider, outside Cardinal sessions: record it, see what is left")
+    x.add_argument("provider", nargs="?")
+    x.add_argument("amount", nargs="?", type=float, help="USD; negative to correct")
+    x.add_argument("--owner", default="us", help="whose account: us (default) or a peer's name")
+    x.add_argument("--job", help="the job's id: recording the same job again replaces the amount")
+    x.add_argument("--note")
+    x.add_argument("--json", action="store_true")
+    as_(x)
+    x = s.add_parser("run", help="run a script on an executor from conclave.toml: conclave run --on <name> <script> [-- args]")
+    x.add_argument("--on", required=True, metavar="EXECUTOR")
+    x.add_argument("script")
+    x.add_argument("args", nargs="*")
+    x.add_argument("--note")
+    as_(x)
+    x = s.add_parser("jobs", help="open jobs (conclave run)")
+    x.add_argument("--all", action="store_true")
+    x.add_argument("--json", action="store_true")
+    x = s.add_parser("job", help="one job: show it, ask its executor, or report what happened to it")
+    x.add_argument("id", type=int, nargs="?")
+    x.add_argument("--status", action="store_true", help="run the executor's status command")
+    x.add_argument("--logs", action="store_true")
+    x.add_argument("--fetch", nargs="?", const=True, metavar="DEST", help="run the fetch command (default dest: results/job-<id>)")
+    x.add_argument("--submitted", metavar="ID", help="the operator started it; its id on the executor")
+    x.add_argument("--running", action="store_true")
+    x.add_argument("--done", action="store_true")
+    x.add_argument("--results", metavar="WHERE", help="with --done: a path or URL the lane can read")
+    x.add_argument("--failed", metavar="WHY")
+    x.add_argument("--cancel", action="store_true")
+    x.add_argument("--note")
+    as_(x)
+    x = s.add_parser("decisions", help="who decided what and when: the Pope, the operator, the Dean, peers")
+    x.add_argument("--since", metavar="WHEN")
+    x.add_argument("--by", metavar="NAME")
+    x.add_argument("-n", type=int, default=0)
+    x.add_argument("--json", action="store_true")
     x = s.add_parser("lock", help="run a command holding a shared lock, e.g. conclave lock gpu -- python bench.py")
     x.add_argument("name")
     x.add_argument("--timeout", type=float, metavar="MIN", help="stop the job after this long (default: limits.max_command_min)")
@@ -1241,19 +1760,21 @@ HANDLERS = {
     "end": cmd_end, "report": cmd_report, "devils": cmd_devils, "ping": cmd_ping, "board": cmd_board,
     "lock": cmd_lock, "logs": cmd_logs, "loop": cmd_loop, "dean": cmd_dean, "retire": cmd_retire,
     "assign": cmd_assign, "watch": cmd_watch, "wait": cmd_wait, "sleep": cmd_wait, "tell": cmd_tell,
-    "ask": cmd_ask, "asks": cmd_asks, "answer": cmd_answer, "ack": cmd_ack,
+    "ask": cmd_ask, "asks": cmd_asks, "answer": cmd_answer, "ack": cmd_ack, "gate": cmd_gate, "result": cmd_result,
+    "slot": cmd_slot, "peer": cmd_peer, "owe": cmd_owe, "spend": cmd_spend, "run": cmd_run, "jobs": cmd_job,
+    "job": cmd_job, "decisions": cmd_decisions,
 }
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     head, job = argv, []
-    if argv[:1] == ["lock"] and "--" in argv:  # everything after -- is the job, flags and all
+    if argv[:1] in (["lock"], ["run"]) and "--" in argv:  # everything after -- is the job (or its arguments), flags and all
         k = argv.index("--")
         head, job = argv[:k], argv[k + 1:]
     a = parser().parse_args(head)
     if job:
-        a.cmd = job
+        setattr(a, "cmd" if a.command == "lock" else "args", job)
     try:
         if a.command == "init":
             return cmd_init(a)

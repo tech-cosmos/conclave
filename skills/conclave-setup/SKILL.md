@@ -135,6 +135,38 @@ On the box:
 - Loops and the watch do not restart by themselves after a box reboot: run `conclave start` (and the
   watch) from the box's own startup, e.g. a systemd user unit or `@reboot` cron line.
 
+## 4b. Compute outside the box, and teammates outside Conclave
+
+Conclave has no provider adapters. An executor is your own shell commands, with `{script}` `{args}` `{id}`
+`{dest}` filled in (quoted):
+
+```toml
+[executors.cloud]                   # lanes can reach it: `submit` runs when a lane calls `conclave run`
+submit = "./tools/submit.sh {script} {args}"    # your wrapper; it must print the job's id as its last line
+status = "./tools/status.sh {id}"
+logs   = "./tools/logs.sh {id}"
+
+[executors.jarvis]                  # a cluster behind a VPN: only the operator can reach it
+reach  = "operator"
+submit = "sbatch --parsable {script} {args}"
+fetch  = "rsync -a jarvis:runs/{id}/ {dest}/"
+note   = "behind the VPN and Okta; images must be Apptainer"
+
+[caps]                              # optional, USD, for spend recorded with `conclave spend`; warns, never pauses
+daytona = 1500
+"modal:dan" = 195
+```
+
+Write the command lines for the tools the Pope actually has and test each once by hand; do not guess flags.
+For a `reach = "operator"` executor, tell the Pope what they will be asked to do: run the job themselves, then
+`conclave job <id> --submitted <its id>` and `--done --results <where>`.
+
+A teammate with their own agent: `conclave peer add <name> --github owner/repo --issues 6,8 --login <gh-user>`.
+This needs the `gh` CLI logged in on the machine that runs `conclave peer sync` / `conclave watch`. Add
+`--post` only if the Pope wants replies queued as issue comments; each one still waits for
+`conclave peer send <id>`. `[pope] else_run = true` lets an overdue `conclave owe` start a command by itself:
+set it only when the Pope asks for that.
+
 ## 5. Budgets
 
 After every Cardinal session the loop records what it cost (`.conclave/spend.jsonl`); `conclave status` shows

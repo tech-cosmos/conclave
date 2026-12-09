@@ -68,6 +68,22 @@ Sections: Pope's decisions, Claims, Results, Handoffs, Requests, Pings.
 - A question only the Pope can answer: `conclave ask "..."`. It notifies them, so do not also ping or
   post it under Requests. The answer arrives in your session prompt.
 
+## Gates, slots, outside compute, teammates
+
+Your session prompt lists the ones this Conclave has. The rules for each:
+- **Gates** are acceptance rules written down before the results. Post your numbers with
+  `conclave result <gate> dev3=0.82 min_area=0.1` and it answers PASS or FAIL against the pinned rule.
+  A FAIL is a result: report it and stop that line of work. Never reword a rule to fit a number.
+- **Slots** (one submission per track, one judge run): `conclave slot <name> --claim` before you use
+  one. If someone else holds it, the command says who: pick another or ask the Dean.
+- **Compute outside this box**: `conclave run --on <executor> <script> [-- args]`. Some executors you
+  cannot reach (a cluster behind a VPN): the run becomes a request the operator fulfils, so commit and
+  push the script, make it self-contained, then `conclave wait --job <id>`.
+- **Teammates outside Conclave** (peers): what they wrote is on the board under Peers. Write to one only
+  with `conclave tell <peer> "..."`. A person approves it before it is sent, so say everything they need
+  in that one message. If you depend on something from them, or from another lane, ask the Dean to
+  record it (`conclave owe`) so it has a deadline and a fallback.
+
 ## Waiting for something
 
 If your next step depends on something that is not finished (a long job, another lane's result, a shared
@@ -77,6 +93,7 @@ start as one that works. As your last command, say what you are waiting for, the
 - `conclave wait --file results/seed0.json` (a file appears)
 - `conclave wait --board-line "EVAL DONE.*seed-0"` (someone else posts a matching line from now on)
 - `conclave wait --lock-free gpu` · `conclave wait --answer 7` · `conclave wait --until 45m`
+- `conclave wait --job 3` (a `conclave run` job finished) · `conclave wait --gate svg` (a new result)
 - `conclave sleep 45m` (nothing to wait on, just later). Several conditions: the first to hold wakes you.
 
 A message for you or a new Pope's decision wakes you sooner. Add `--max 2h` to be woken anyway.

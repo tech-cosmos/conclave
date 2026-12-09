@@ -7,6 +7,9 @@
   board-archive/       older board lines, one file per day; board-notes/ holds posts too long for one line
   messages.json        direct messages (`tell`) and questions for the Pope (`ask` / `answer`)
   spend.jsonl          what each finished session cost, one line each (see spend.py)
+  gates.json, slots.json, peers.json, jobs.json, ledger.json
+                       pinned rules and their results; who holds which slot; outside teammates, their outbox and
+                       owed results; jobs on outside compute; money spent with providers
   lanes/<name>.md      one brief per Cardinal (lanes/archive/ keeps replaced ones)
   worktrees/<name>/    each Cardinal's checkout, on branch conclave/<name>
   devils/              one file per Devils round
@@ -33,7 +36,7 @@ from pathlib import Path
 from conclave.config import Config, Member
 
 LANE_PLACEHOLDER = "(The Dean writes this lane.)"
-BOARD_SECTIONS = ["Pope's decisions", "Claims", "Results", "Handoffs", "Requests", "Pings"]
+BOARD_SECTIONS = ["Pope's decisions", "Operator", "Claims", "Results", "Handoffs", "Requests", "Peers", "Pings"]
 
 
 def utcnow() -> str:

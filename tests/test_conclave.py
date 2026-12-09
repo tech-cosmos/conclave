@@ -692,5 +692,184 @@ class SpendTests(unittest.TestCase):
         self.assertIn("does not report what it spends", cli(root, "doctor").stdout)
 
 
+FAKE_GH = textwrap.dedent("""\
+    #!/bin/bash
+    echo "$@" >> "$GH_LOG"
+    if [ "$1" = api ]; then
+      case "$2" in
+        *issues/8/*) echo '[{"id":101,"user":{"login":"dan-gh"},"body":"B200 run finished: dev3 0.81","created_at":"2026-12-09T10:00:00Z"},
+                            {"id":102,"user":{"login":"passerby"},"body":"unrelated","created_at":"2026-12-09T10:01:00Z"}]';;
+        *) echo '[]';;
+      esac
+    elif [ "$1" = issue ]; then cat > "$GH_LOG.body"; echo "https://github.com/acme/halo/issues/$3#issuecomment-1"; fi
+""")
+
+
+class TeamTests(unittest.TestCase):
+    """Round 2 of the field feedback: gates, slots, peers, owed results, provider spend, outside compute."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.root = make_repo(self.tmp, BASE + textwrap.dedent("""
+            [pope]
+            notify = "none"
+            [executors.jarvis]
+            reach = "operator"
+            submit = "sbatch {script}"
+            note = "behind the VPN"
+            [executors.box]
+            submit = "echo queued; echo job-77"
+            status = "echo RUNNING {id}"
+            fetch = "echo out > {dest}/result.txt"
+            [caps]
+            daytona = 100
+            "modal:dan" = 195
+        """))
+        self.cfg = config.load(self.root)
+        scaffold(self.cfg)
+        bin_ = self.tmp / "bin"
+        bin_.mkdir()
+        (bin_ / "gh").write_text(FAKE_GH)
+        (bin_ / "gh").chmod(0o755)
+        self.gh = {"PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "GH_LOG": str(self.tmp / "gh.log")}
+
+    def test_a_gate_is_pinned_once_and_judged_from_the_numbers(self):
+        from conclave import gates
+        r = cli(self.root, "gate", "svg", "--rule", "no area below 0, dev-3 at least 0.80",
+                "--check", "dev3 >= 0.80 and min_area >= 0", "--as", "operator")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(cli(self.root, "gate", "svg", "--rule", "dev-3 at least 0.5").returncode, 2)  # never edited
+        self.assertIn("FAIL", cli(self.root, "result", "svg", "dev3=0.82", "min_area=-0.1", lane="alpha").stdout)
+        self.assertIn("PASS", cli(self.root, "result", "svg", "dev3=0.82", "min_area=0", lane="alpha").stdout)
+        self.assertEqual(cli(self.root, "result", "svg", "dev3=0.9", lane="alpha").returncode, 2)  # min_area missing
+        self.assertEqual(cli(self.root, "gate", "svg", "--judge", "fail").returncode, 2)  # a check is not overridden
+        g = json.loads(cli(self.root, "status", "--json").stdout)["gates"][0]
+        self.assertEqual((g["state"], g["pinned_by"], g["amended"], g["results"]), ("PASS", "operator", 0, 2))
+        cli(self.root, "gate", "svg", "--rule", "dev-3 at least 0.5", "--check", "dev3 >= 0.5", "--amend")
+        out = cli(self.root, "status").stdout
+        self.assertIn("rule changed 1x", out)  # a rule moved after the numbers came in is visible
+        self.assertIn("judged under the earlier rule", out)
+        cli(self.root, "gate", "look", "--rule", "the render looks right", "--as", "pope")
+        self.assertIn("waits for a person", cli(self.root, "result", "look", "seed", "3", lane="alpha").stdout)
+        cli(self.root, "gate", "look", "--judge", "pass", "--why", "by eye", "--as", "operator")
+        self.assertIn("operator (operator)", cli(self.root, "decisions").stdout)
+        for bad in ('__import__("os").system("x")', "a.b > 1", "open('x')", "[1][0] > 0"):
+            with self.assertRaises(config.ConfigError, msg=bad):
+                gates.names_in(bad)
+        self.assertTrue(gates.evaluate("0 <= lo < hi and max(a, b) / 2 > 1", {"lo": 0, "hi": 3, "a": 1, "b": 4}))
+
+    def test_slots_are_claimed_once(self):
+        self.assertEqual(cli(self.root, "slot", "ft-nemotron", "--claim", lane="alpha").returncode, 0)
+        r = cli(self.root, "slot", "ft-nemotron", "--claim", lane="beta")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("held by alpha", r.stdout)
+        cli(self.root, "slot", "ft-nemotron", "--owner", "dan", "--status", "finance entry", "--force")
+        s = json.loads(cli(self.root, "status", "--json").stdout)["slots"]["ft-nemotron"]
+        self.assertEqual((s["owner"], s["status"], s["history"][0]["owner"]), ("dan", "finance entry", "alpha"))
+
+    def test_a_peers_comments_come_in_and_nothing_goes_out_without_approval(self):
+        r = cli(self.root, "peer", "add", "dan", "--github", "acme/halo", "--issues", "6,8", "--login", "dan-gh",
+                "--post", **self.gh)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(cli(self.root, "peer", "add", "alpha").returncode, 2)  # a Cardinal's name
+        self.assertIn("1 new comment", cli(self.root, "peer", "sync", **self.gh).stdout)
+        self.assertIn("nothing new", cli(self.root, "peer", "sync", **self.gh).stdout)  # each comment once
+        line = board_section(self.cfg, "Peers")[-1]
+        self.assertIn(" dan: [acme/halo#8", line)
+        self.assertIn("B200 run finished", line)
+        self.assertNotIn("unrelated", "\n".join(board_section(self.cfg, "Peers")))  # only dan's login
+        cli(self.root, "peer", "set", "dan", "--status", "limited", "--until", "12h", "--quiet-until", "6h",
+            "--note", "usage limit")
+        st = json.loads(cli(self.root, "status", "--json").stdout)
+        self.assertIn("limited until", st["peers"]["dan"]["presence"])
+        self.assertIn("do not contact until", st["peers"]["dan"]["presence"])
+        r = cli(self.root, "tell", "dan", "please post the B200 log", "--issue", "8", lane="alpha", **self.gh)
+        self.assertIn("not posted yet", r.stdout)
+        self.assertNotIn("issue comment", (self.tmp / "gh.log").read_text())  # a lane cannot post to GitHub
+        self.assertEqual(cli(self.root, "peer", "send", "1", **self.gh).returncode, 2)  # quiet hours hold it
+        r = cli(self.root, "peer", "send", "1", "--force", lane="alpha", **self.gh)  # an agent session may not approve
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("issue comment", (self.tmp / "gh.log").read_text())
+        r = cli(self.root, "peer", "send", "1", "--force", **self.gh)
+        self.assertIn("posted to acme/halo#8", r.stdout)
+        self.assertIn("please post the B200 log", (self.tmp / "gh.log.body").read_text())
+        self.assertIn("From alpha", (self.tmp / "gh.log.body").read_text())
+        self.assertEqual(cli(self.root, "peer", "send", "1", "--force", **self.gh).returncode, 2)  # never twice
+        cli(self.root, "peer", "add", "eve")  # no bridge: relayed by hand, and visible until someone did
+        self.assertIn("relays it by hand", cli(self.root, "tell", "eve", "hello").stdout)
+        self.assertEqual(json.loads(cli(self.root, "status", "--json").stdout)["messages"][0]["to"], "eve")
+
+    def test_an_owed_result_fires_its_fallback_once_when_overdue(self):
+        import time
+        from conclave import loop, messages, peers
+        self.assertEqual(cli(self.root, "owe", "dan", "full benchmark", "--by", "1h", "--else-run", "touch x").returncode, 2)
+        r = cli(self.root, "owe", "dan", "verified", "full", "benchmark", "--by", "1s",
+                "--else", "launch the fallback runner", "--else-tell", "alpha", "--as", "operator")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(peers.fire_due(self.cfg), [])  # not due yet
+        time.sleep(1.2)
+        self.assertEqual(len(peers.fire_due(self.cfg)), 1)
+        self.assertEqual(peers.fire_due(self.cfg), [])  # every loop checks; only the first acts
+        self.assertIn("overdue (owed #1): dan owes", board_section(self.cfg, "Requests")[-1])
+        box = messages.inbox(messages.all_(self.cfg), "alpha")
+        self.assertIn("launch the fallback runner", box[0]["text"])
+        self.assertIn("OVERDUE", cli(self.root, "status").stdout)
+        cli(self.root, "owe", "alpha", "the ablation table", "--by", "3h")
+        self.assertIn('You owe: "the ablation table"', loop._team_text(self.cfg, "alpha"))
+        cli(self.root, "owe", "done", "1", "arrived on issue 8")
+        self.assertEqual([o["id"] for o in json.loads(cli(self.root, "owe", "--json").stdout)], [2])
+
+    def test_provider_spend_is_kept_per_owner_and_a_job_is_never_counted_twice(self):
+        cli(self.root, "spend", "modal", "25", "--owner", "dan", "--job", "m1")
+        r = cli(self.root, "spend", "modal", "45", "--owner", "dan", "--job", "m1")
+        self.assertIn("replaced, not added twice", r.stdout)
+        cli(self.root, "spend", "modal", "14")
+        cli(self.root, "spend", "daytona", "85")
+        rows = {(r["provider"], r["owner"]): r for r in json.loads(cli(self.root, "status", "--json").stdout)["providers"]}
+        self.assertEqual((rows["modal", "dan"]["usd"], rows["modal", "dan"]["left"]), (45, 150))
+        self.assertEqual((rows["modal", "us"]["usd"], rows["modal", "us"]["cap"]), (14, None))  # no cap: only shown
+        self.assertEqual(rows["daytona", "us"]["left"], 15)
+        pings = board_section(self.cfg, "Pings")
+        self.assertEqual(len(pings), 1)
+        self.assertIn("cap nearly used: daytona", pings[0])
+        self.assertFalse((self.root / ".conclave/STOP").exists())  # a provider cap warns; it pauses nothing
+
+    def test_jobs_run_on_executors_and_unreachable_ones_become_requests(self):
+        from conclave import waits
+        script = self.root / "train.sh"
+        script.write_text("echo hi\n")
+        r = cli(self.root, "run", "--on", "box", "train.sh", "--", "--epochs", "3", lane="alpha")
+        self.assertIn("#1 on box: submitted (id job-77)", r.stdout)
+        self.assertEqual(cli(self.root, "job", "1", "--status").stdout.strip(), "RUNNING job-77")
+        dest = self.tmp / "out"
+        self.assertEqual(cli(self.root, "job", "1", "--fetch", str(dest)).returncode, 0)
+        self.assertEqual((dest / "result.txt").read_text().strip(), "out")
+        r = cli(self.root, "run", "--on", "jarvis", "train.sh", lane="alpha")
+        self.assertIn("the operator runs it", r.stdout)
+        self.assertIn("job #2 needs the operator", board_section(self.cfg, "Requests")[-1])
+        self.assertEqual(cli(self.root, "run", "--on", "nowhere", "train.sh").returncode, 2)
+        self.assertEqual(cli(self.root, "wait", "--job", "2", lane="alpha").returncode, 0)
+        w = waits.read(self.cfg, "alpha")
+        self.assertIsNone(waits.check(self.cfg, "alpha", w))
+        cli(self.root, "job", "2", "--submitted", "4242")
+        self.assertIsNone(waits.check(self.cfg, "alpha", w))
+        cli(self.root, "job", "2", "--done", "--results", "hf://datasets/acme/run1")
+        self.assertEqual(waits.check(self.cfg, "alpha", w), "job #2 is done")
+        self.assertIn("results: hf://datasets/acme/run1", board_section(self.cfg, "Results")[-1])
+        self.assertEqual([j["id"] for j in json.loads(cli(self.root, "jobs", "--json").stdout)], [1])
+
+    def test_the_operator_has_its_own_channel_and_it_wakes_lanes(self):
+        from conclave import waits
+        before = waits.decisions_count(self.cfg)
+        self.assertEqual(cli(self.root, "board", "operator", "Dan is offline, we take the lead", "--as", "operator").returncode, 0)
+        self.assertEqual(waits.decisions_count(self.cfg), before + 1)
+        self.assertIn(" operator: Dan is offline", board_section(self.cfg, "Operator")[-1])
+        cli(self.root, "board", "decisions", "ship the 4-bit bake")
+        out = cli(self.root, "decisions").stdout
+        self.assertIn("pope (the Pope)", out)
+        self.assertIn("operator (operator)", out)
+        self.assertIn("steering", out)
+
+
 if __name__ == "__main__":
     unittest.main()

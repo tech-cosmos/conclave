@@ -97,12 +97,26 @@ class Limits:
 
 
 @dataclass
+class Executor:
+    """Compute outside the team's box, as four shell commands the project writes itself (see jobs.py)."""
+
+    name: str
+    reach: str = "lane"  # "lane": a Cardinal can run the commands; "operator": only the operator can
+    submit: str = ""  # {script} {args} {job}; prints the job's id as its last line
+    status: str = ""  # {id}
+    logs: str = ""  # {id}
+    fetch: str = ""  # {id} {dest}
+    note: str = ""
+
+
+@dataclass
 class Pope:
     notify: str = "desktop"  # none | desktop | ntfy:<topic> | command:<shell command with {message}>
     approve: list[str] = field(default_factory=lambda: [
         "rule changes", "deleting or withdrawing anything", "anything public (posts, emails, releases)",
         "new logins or credentials", "spending past the budget",
     ])
+    else_run: bool = False  # may `conclave owe --else-run` start a command unattended when a result is overdue
 
 
 @dataclass
@@ -129,6 +143,8 @@ class Config:
     budget_usd: float = 0  # every lane is paused once the team's sessions have cost this much (0 = no cap)
     budget_tokens: int = 0
     budget_warn_at: float = 0.8  # the Pope is warned at this fraction of a budget (0 = no warning)
+    executors: dict[str, Executor] = field(default_factory=dict)
+    caps: dict[str, float] = field(default_factory=dict)  # opt-in: "provider" or "provider:owner" -> USD
 
     @property
     def workdir(self) -> Path:
@@ -280,6 +296,15 @@ def load(root: Path | None = None) -> Config:
         budget_usd=_amount(c, "budget_usd", "[conclave]"), budget_tokens=int(_amount(c, "budget_tokens", "[conclave]")),
         budget_warn_at=_amount({"budget_warn_at": 0.8, **c}, "budget_warn_at", "[conclave]", top=1),
     )
+    for ename, e in raw.get("executors", {}).items():
+        extra = set(e) - (set(Executor.__dataclass_fields__) - {"name"})
+        if extra or not NAME_RE.match(ename):
+            raise ConfigError(f"executor {ename!r}: " + (f"unknown keys {sorted(extra)}" if extra else "bad name"))
+        if e.get("reach", "lane") not in ("lane", "operator"):
+            raise ConfigError(f"executor {ename!r}: reach must be \"lane\" or \"operator\"")
+        cfg.executors[ename] = Executor(name=ename, **{k: str(v) for k, v in e.items()})
+    for key in raw.get("caps", {}):
+        cfg.caps[key.lower()] = _amount(raw["caps"], key, "[caps]")
     for m in [dean, *cardinals, *devils]:
         cfg.provider_for(m)  # validates provider names
     return cfg

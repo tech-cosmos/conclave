@@ -88,6 +88,22 @@ every branch is pushed, then give a short summary and the report path.
   `conclave answer <id> "..."`. If the Pope will be away: `conclave watch --every 1h --ping --detach`.
 - Several Cardinals on one GPU: lanes must time things inside `conclave lock gpu -- <cmd>`.
 - Session logs may be published: `conclave logs --scan` before handing them over.
+- **Pin the rule before the result**: `conclave gate <name> --rule "..." --check "score >= 0.8"`; lanes
+  post `conclave result <gate> score=0.83`; `status` shows PASS / FAIL. Never `--amend` a rule after
+  results without the Pope's yes.
+- **Handing work to someone else** (a lane or an outside teammate): `conclave owe <who> "<result>" --by
+  <when> --else "<fallback>" [--else-tell <lane>]`. It is stored in the project and checked by every loop,
+  so it survives your session. `conclave owe done <id>` when it arrives.
+- **A teammate outside Conclave** is a peer: `conclave peer add <name> --github owner/repo --issues 6,8
+  --login <gh-user> [--post]`, then `conclave peer sync` (or `watch`) copies their issue comments to the
+  board. Keep their availability current (`conclave peer set <name> --status limited --until 12h`).
+  `conclave tell <peer> "..."` only queues a message: **never post to GitHub for the team yourself**; the
+  Pope or operator approves each one with `conclave peer send <id>`.
+- One submission per track, one judge run: `conclave slot <name> --owner ... --status ...`.
+- Compute outside the box: add `[executors.<name>]` to `conclave.toml` (see `conclave-setup`), lanes use
+  `conclave run --on <name> <script>`. Money spent there: `conclave spend <provider> <amount>`.
+- Steering for the Pope from another session? You are the **operator**: post with `--as operator`
+  (`conclave board operator "..."`), and read `conclave decisions` for who decided what.
 
 ## Ask the Pope first, always
 
@@ -107,6 +123,7 @@ conclave.toml              roles → runners/models/providers, compute, loop set
 .conclave/spend.jsonl      what each finished session cost (summed by `conclave status`)
 .conclave/env              optional: the team's keys (KEY=value, chmod 600), read by every command and loop
 .conclave/WATCH.md         the latest `conclave watch` report
+.conclave/{gates,slots,peers,jobs,ledger}.json   rules and results, slot owners, peers and owed results, jobs, provider spend
 .conclave/devils/          one file per Devils round
 .conclave/logs/            loop and session logs
 ```

@@ -179,6 +179,9 @@ conclave.toml              every role → runner / model / provider; compute; lo
   board-archive/<day>.md   older board lines (COORD.md keeps the newest 200 per section)
   messages.json            direct messages and questions for the Pope (`tell`, `ask`, `answer`)
   spend.jsonl              what every finished session cost, one line each (the totals in `status` are summed from it)
+  gates.json slots.json peers.json jobs.json ledger.json
+                           pinned rules and results · slot owners · outside teammates, outbox, owed results ·
+                           jobs on outside compute · money spent with providers
   env                      optional: the team's keys (KEY=value, chmod 600); every command and loop reads it
   lanes/<name>.md          one brief per Cardinal (`conclave assign` replaces it and archives the old one)
   WATCH.md                 the latest `conclave watch` report
@@ -224,7 +227,14 @@ What's built in, so you don't have to ask:
 | `conclave ask "<question>" [--wait]` / `asks` / `answer <id> "<text>"` | The Pope's queue: agents ask (you get notified), you answer from anywhere, the asker is woken with the answer. |
 | `conclave assign <lane> <brief.md>` | Replace a lane's brief (the old one is archived). |
 | `conclave retire <lane>` | Stop a lane for good and hide it from `status`. |
-| `conclave wait --file/--board-line/--lock-free/--until/--answer` · `conclave sleep 45m` | For Cardinals: start my next session when this holds. |
+| `conclave wait --file/--board-line/--lock-free/--until/--answer/--job/--gate` · `conclave sleep 45m` | For Cardinals: start my next session when this holds. |
+| `conclave gate <name> --rule "..." [--check "<expr>"]` · `conclave result <gate> k=v ...` | Pin an acceptance rule before the results; lanes post numbers and get PASS / FAIL against it. `--amend` records a visible rule change; `--judge pass\|fail` for rules in words. |
+| `conclave owe <who> "<result>" --by <when> --else "..."` · `owe done <id>` | A result someone owes by a time, with a fallback that is announced (and sent to a lane with `--else-tell`) when it is overdue. Kept in the project, checked by every loop. |
+| `conclave peer add\|set\|sync\|outbox\|send\|drop\|remove` | Teammates outside Conclave: presence, their GitHub issue comments onto the board, messages for them held until you approve. |
+| `conclave slot <name> [--owner --branch --status] [--claim] [--free]` | Who holds which scarce place (a track, a judge slot). A claim on a held slot is refused. |
+| `conclave run --on <executor> <script> [-- args]` · `conclave jobs` · `conclave job <id> ...` | Jobs on compute outside the box, through executors you define. Unreachable ones become requests to the operator. |
+| `conclave spend [<provider> <amount> --owner --job]` | Money spent with providers, per owner, against optional caps. |
+| `conclave decisions [--since] [--by]` | Who decided what and when: the Pope, the operator, the Dean, answers, gate rules. |
 | `conclave devils "<brief>" [-f file] [--only name]...` | One Devils round, in parallel. Answers land in `.conclave/devils/`. |
 | `conclave pause [names] [--now]` | Stop after the current session (`--now` kills it). Warns about unpushed work. A reached budget does the same by itself. |
 | `conclave end [--out path]` | Stop everything, check every branch is pushed, write the report with what each lane spent (e.g. into your Obsidian vault). |
@@ -311,10 +321,73 @@ subscription the team may use: a `budget_tokens`, or a `budget_usd` in those API
 A session that is killed at its time limit before it prints a result is recorded as unknown too. Devils rounds and
 the Dean's own session are not counted.
 
+## Working with people and compute outside the team
+
+**Gates.** The best decisions come from writing the rule before seeing the numbers:
+
+```bash
+conclave gate svg --rule "no area wholly below 0; dev-3 at least 0.80" --check "dev3 >= 0.80 and min_area >= 0"
+conclave result svg dev3=0.82 min_area=-0.1      # a lane: -> FAIL, on the board and in status
+```
+
+A `--check` may use the result's names, numbers, `+ - * /`, comparisons, `and / or / not`, `min / max / abs`;
+it never runs code. A pinned rule is never edited: `--amend` adds a new version, and `status` then says the rule
+changed and which results were judged under the old one. A rule in words only is judged by a person
+(`conclave gate <name> --judge pass --why "..."`).
+
+**Peers** are teammates who work outside Conclave, with their own agent:
+
+```bash
+conclave peer add dan --github acme/halo --issues 6,8 --login dan-gh --post
+conclave peer set dan --status limited --until 12h --quiet-until 6h --note "usage limit"
+conclave owe dan "verified full benchmark" --by 2026-12-10T12:00Z --else "launch our fallback runner" --else-tell bake
+conclave tell dan "please post the B200 log" --issue 8     # goes to the outbox
+conclave peer outbox ; conclave peer send 1                # you approve; only then is it posted
+```
+
+Their new issue comments are copied to the board (section Peers) by `conclave peer sync` and by every
+`conclave watch` cycle, through the `gh` CLI you are logged in to; Conclave holds no token. **Nothing is posted
+to GitHub without `conclave peer send <id>`**, and not at all unless the peer was added with `--post`. That
+command is refused inside a Cardinal's or the Dean's own session; this is a guard rail for cooperative
+agents, not a sandbox. Only
+comments written after `peer add` are read. An overdue `owe` is announced once on the board and to you; a
+command as fallback (`--else-run`) needs `else_run = true` under `[pope]`.
+
+**Executors** are compute outside the box, described by your own commands. Conclave ships no provider code:
+
+```toml
+[executors.jarvis]
+reach  = "operator"                 # lanes cannot reach it: a run becomes a request you fulfil
+submit = "sbatch --parsable {script} {args}"   # must print the job id as its last line
+status = "squeue -h -j {id} -o %T"
+fetch  = "rsync -a jarvis:runs/{id}/ {dest}/"
+note   = "behind the VPN; images must be Apptainer"
+```
+
+A lane runs `conclave run --on jarvis train.sh -- --epochs 3`, then `conclave wait --job <id>`. With
+`reach = "lane"` (the default) `submit` runs at once. With `reach = "operator"` you are pinged, run it
+yourself, and report with `conclave job <id> --submitted <its id>`, then `--done --results <path or URL>` or
+`--failed "why"`, which wakes the lane. Conclave does not run the commands on your laptop for you.
+
+**Provider spend** that Conclave cannot see (GPU hours, a teammate's account) is recorded by hand, with
+optional caps. A cap here warns you; it cannot pause anything:
+
+```toml
+[caps]
+daytona = 1500
+"modal:dan" = 195        # provider:owner
+```
+
+`conclave spend modal 45 --owner dan --job m1` records it; the same `--job` again replaces the amount, so a
+job is never counted twice.
+
 ## `status --json`
 
 `conclave status --json` is meant for scripts. Top level: `name`, `goal`, `now`, `stopped`, `cardinals`,
-`asks` (open questions), `messages` (unacknowledged), `locks` (`{name: [holder, waiters...]}`), `claims`,
+`asks` (open questions), `messages` (unacknowledged), `locks` (`{name: [holder, waiters...]}`), `gates`
+(`name`, `state`: PASS / FAIL / awaiting judgement / no result yet, `rule`, `check`, `pinned`, `pinned_by`,
+`amended`, `stale`, `last`), `slots`, `peers` (with `presence`), `owes` (with `overdue_s`), `outbox`, `jobs`
+(open ones), `providers` (`provider`, `owner`, `usd`, `cap`, `left`), `claims`,
 `requests`, `pings`, and `spend` for the whole team: `usd`, `tokens`, `sessions`, `no_usd_sessions`,
 `unknown_sessions`, `budget_usd`, `budget_tokens`, `warn_at`, `unknown_lanes`, `text`. Each Cardinal:
 
@@ -345,7 +418,7 @@ read-only.
 
 ## Status
 
-`v0.2`: the loop, the board, the Devils, the skills, and local and remote compute all work. They're covered by
+`v0.3`: the loop, the board, the Devils, the skills, and local and remote compute all work. They're covered by
 tests that use a stand-in agent (`python -m unittest discover tests`), and were checked end to end with real
 Claude Code Cardinals and OpenRouter Devils. Cost tracking per Cardinal with a budget pause is in (USD for
 `claude`, tokens for `codex`; the other runners are recorded as unknown). Next up: a live web view of the board,
