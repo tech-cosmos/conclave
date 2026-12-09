@@ -138,14 +138,15 @@ On the box:
 ## 5. Budgets
 
 After every Cardinal session the loop records what it cost (`.conclave/spend.jsonl`); `conclave status` shows
-each lane's spend and the team's total against the budget.
+each lane's spend and the team's total. **A spend cap is opt-in**: unless `budget_usd` or `budget_tokens` is
+set, nothing is ever paused for money. Do not add one on your own; ask the Pope whether they want one.
 
 ```toml
 [conclave]
-budget = "2 days, $40 of API calls"   # the Pope's words; if it holds exactly one dollar amount, that is enforced
-budget_usd = 40          # optional: the enforced number itself (wins over the text; 0 = never pause for money)
-budget_tokens = 0        # optional: a team limit in tokens (0 = none)
-budget_warn_at = 0.8     # the Pope is warned once at this fraction of any budget (0 = no warning)
+budget = "2 days, $40 of API calls"   # the Pope's words, quoted to every agent; never enforced
+budget_usd = 40          # opt in: every lane is paused once the team has spent this (0 or absent = no cap)
+budget_tokens = 0        # opt in: a team cap in tokens (0 or absent = none)
+budget_warn_at = 0.8     # the Pope is warned once at this fraction of any cap (0 = no warning)
 
 [[cardinals]]
 name = "core"
@@ -163,8 +164,12 @@ budget_tokens = 3000000  # optional, per Cardinal: the same in tokens
   `custom` report nothing Conclave reads, so their sessions show as `unknown` and no budget stops them.
   `conclave doctor` names the lanes a budget cannot see. For those, and as the hard stop for all, set a
   spending limit with the provider.
-- The USD figure is Claude Code's own (`total_cost_usd`, list prices): on a subscription login it is what the
-  API would have charged; with a non-Anthropic `provider` it may differ from that provider's bill.
+- The USD figure is Claude Code's own (`total_cost_usd`, list prices); with a non-Anthropic `provider` it may
+  differ from that provider's bill.
+- **Subscription logins** (Claude Max and the like): no money is charged per session, so that figure is only
+  what the API would have charged, and by default it stops nothing. If the Pope wants to limit how much of the
+  subscription the team uses, ask them for a number and set it as `budget_tokens`, or as `budget_usd` in
+  those API-equivalent dollars.
 - Token counts are not comparable across runners (Claude Code's include cache reads), so use `budget_tokens`
   per Cardinal rather than for a mixed team.
 

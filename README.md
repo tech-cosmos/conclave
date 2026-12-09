@@ -198,9 +198,9 @@ What's built in, so you don't have to ask:
 - **An idle Cardinal gets paused**, not handed busywork.
 - **Back-off.** A session that dies in seconds without a commit (expired login, usage limit, outage)
   backs off instead of burning the budget, longer each time; `status` says which it was.
-- **Spend is counted, and a budget pauses the team.** After every session the loop records what it cost.
-  At 80% of a budget you are warned; at the limit no new session starts and you are told
-  ([Budgets](#budgets)).
+- **Spend is counted, and you can cap it.** After every session the loop records what it cost. Nothing is
+  paused for money unless you set a cap; with one, you are warned at 80% and at the limit no new session
+  starts ([Budgets](#budgets)).
 - **Waiting costs nothing.** A Cardinal that depends on a long job ends its session with
   `conclave wait --file results.json` (or a board line, a free lock, a time, an answer) and its loop
   sleeps until that holds, instead of waking every 15 minutes to look.
@@ -275,14 +275,15 @@ conclave answer 7 "yes, two more GPU hours"
 ## Budgets
 
 After each session the loop reads what it cost from the runner's own output and appends it to
-`.conclave/spend.jsonl`, so totals survive restarts.
+`.conclave/spend.jsonl`, so totals survive restarts. **A cap is opt-in.** Without `budget_usd` or
+`budget_tokens`, spend is only shown and Conclave never pauses for money, whatever the `budget` line says.
 
 ```toml
 [conclave]
-budget = "2 days, $40 of API calls"   # your words, quoted to every agent; its one dollar amount is enforced
-# budget_usd = 60        # or set the number yourself (0 = never pause for money)
+budget = "2 days, $40 of API calls"   # your words, quoted to every agent; never enforced
+budget_usd = 40          # opt in: every lane is paused once the team has spent this
 # budget_tokens = 0      # the same in tokens, for lanes whose runner reports no price
-# budget_warn_at = 0.8   # you are warned at this fraction of a budget (0 = no warning)
+# budget_warn_at = 0.8   # you are warned at this fraction of a cap (0 = no warning)
 
 [[cardinals]]
 name = "query"
@@ -302,6 +303,10 @@ What each runner reports, in the form Conclave starts it:
 | `claude` | USD and tokens | the final `result` event of its stream-json transcript (`total_cost_usd`). It is Claude Code's own figure at list prices: on a subscription login it is what the API would have charged, and with a non-Anthropic `provider` it may not match that provider's bill. |
 | `codex` | tokens only | the `tokens used` line that ends `codex exec`. Only `budget_tokens` can stop a Codex lane. |
 | `gemini`, `opencode`, `aider`, `custom` | unknown | Conclave does not read spend from these yet (`gemini -p` prints none in text mode). Their sessions are recorded and shown as **unknown**, never as $0, and no budget can stop them: use your provider's own spending limit for these lanes. |
+
+**On a subscription login** (Claude Max and the like) no money is charged per session, so the dollars in
+`status` are only what the API would have charged. Leave the cap off, or use it to limit how much of the
+subscription the team may use: a `budget_tokens`, or a `budget_usd` in those API-equivalent dollars.
 
 A session that is killed at its time limit before it prints a result is recorded as unknown too. Devils rounds and
 the Dean's own session are not counted.
@@ -332,8 +337,8 @@ the Dean's own session are not counted.
 Cardinals run unattended **with full permissions in their worktree** (`claude --dangerously-skip-permissions`,
 `codex --dangerously-bypass-approvals-and-sandbox`, `gemini --yolo`). That's what makes overnight runs
 possible, and it also means they can run any command your user can. **Run Conclaves in a container, VM or
-cloud sandbox** unless you trust the repo and the lanes. Keep secrets out of the box. Set a [budget](#budgets):
-Conclave pauses the team when it is reached, for the lanes whose runner reports its spend (`claude` in USD,
+cloud sandbox** unless you trust the repo and the lanes. Keep secrets out of the box. If you pay per token,
+set a [spend cap](#budgets): Conclave pauses the team when it is reached, for the lanes whose runner reports its spend (`claude` in USD,
 `codex` in tokens). It checks between sessions and cannot see the other runners, the Devils or the Dean, so keep
 a spending limit on your provider dashboards as the hard stop. Devils that run on an agent CLI are started
 read-only.

@@ -124,10 +124,11 @@ class Config:
     board: Board = field(default_factory=Board)
     limits: Limits = field(default_factory=Limits)
     env_file: str = ""
-    budget_usd: float = 0  # every lane is paused once the team's sessions have cost this much (0 = no limit)
+    # Spend caps are opt-in: nothing is ever paused for money unless one of these is set. `budget` above is
+    # only words for the agents, whatever amount it mentions.
+    budget_usd: float = 0  # every lane is paused once the team's sessions have cost this much (0 = no cap)
     budget_tokens: int = 0
     budget_warn_at: float = 0.8  # the Pope is warned at this fraction of a budget (0 = no warning)
-    budget_from_text: bool = False  # budget_usd was read from the one dollar amount in `budget`
 
     @property
     def workdir(self) -> Path:
@@ -194,15 +195,6 @@ def find_root(start: Path | None = None) -> Path:
         if (d / CONFIG_NAME).exists():
             return d
     raise ConfigError(f"no {CONFIG_NAME} found here or above. Run `conclave init` first.")
-
-
-DOLLARS_RE = re.compile(r"\$\s?(\d[\d,]*(?:\.\d+)?)(k\b)?", re.I)
-
-
-def dollars_in(text: str) -> float | None:
-    """The dollar amount a budget line states ("2 days, $40 of API calls" -> 40), if it states exactly one."""
-    found = {float(n.replace(",", "")) * (1000 if k else 1) for n, k in DOLLARS_RE.findall(text)}
-    return found.pop() if len(found) == 1 else None
 
 
 def _amount(d: dict, key: str, where: str, top: float | None = None) -> float:
@@ -288,10 +280,6 @@ def load(root: Path | None = None) -> Config:
         budget_usd=_amount(c, "budget_usd", "[conclave]"), budget_tokens=int(_amount(c, "budget_tokens", "[conclave]")),
         budget_warn_at=_amount({"budget_warn_at": 0.8, **c}, "budget_warn_at", "[conclave]", top=1),
     )
-    if "budget_usd" not in c:  # no number given: enforce the dollar amount the Pope wrote in `budget`, if there is one
-        stated = dollars_in(cfg.budget)
-        if stated:
-            cfg.budget_usd, cfg.budget_from_text = stated, True
     for m in [dean, *cardinals, *devils]:
         cfg.provider_for(m)  # validates provider names
     return cfg

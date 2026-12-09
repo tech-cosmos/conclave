@@ -16,6 +16,10 @@ ideas. The Pope sets the goal and approves the big stuff; you do everything else
 Ask for anything missing, in ONE message, then start. Don't ask again for what conclave.toml already says.
 - [ ] Goal, finish line (a number you can measure) and deadline
 - [ ] Budget: money, hours, and any scarce limits (judge runs a day, GPU hours)
+- [ ] A spend cap, only if they want one (nothing is paused for money by default): `budget_usd` and/or
+      `budget_tokens` in conclave.toml. On a subscription login no money is charged per session, so ask
+      instead how much of the subscription the team may use: a `budget_tokens`, or a `budget_usd` in
+      API-equivalent dollars (what `status` shows). No answer means no cap.
 - [ ] Compute: this machine, or a remote box (ssh / Daytona / Modal...); GPU if needed
 - [ ] Repo with a remote the Cardinals can push to
 - [ ] Logins only the Pope can do (agent CLI logins, service tokens). **Never log in for them.**
@@ -53,10 +57,12 @@ Every check-in (or when the Pope asks "How's the Conclave?"):
   given busywork. One that is finished for good: `conclave retire <name>`.
 - A lane that waits on a long job should say so with `conclave wait` (see CONCLAVE.md). Many "fast exit"
   sessions in `status --health` mean it is polling instead: tell it to wait.
-- Money: `conclave status` shows each lane's spend and the team's total against the budget (`unknown` means
-  that runner does not report it, not that it was free). A budget that is reached pauses the lane, or every
-  lane, by itself: `status` says `paused, budget: ...` and the Pope is told. Raising `budget_usd` or
-  `budget_tokens` in conclave.toml is the Pope's decision: ask, and after their yes edit it and `conclave start`.
+- Money: `conclave status` shows each lane's spend and the team's total (`unknown` means that runner does
+  not report it, not that it was free; on a subscription login the dollars are what the API would have
+  charged, not a bill). Nothing is paused for money unless the Pope set a cap (`budget_usd` / `budget_tokens`).
+  A cap that is reached pauses the lane, or every lane, by itself: `status` says `paused, budget: ...` and
+  the Pope is told. Setting or raising a cap is the Pope's decision: ask, and after their yes edit
+  conclave.toml and `conclave start`.
 - Stuck (no gain in 2-3 sessions across lanes)? **Call the Devils**: write a brief with real numbers
   from the STATE files (never from memory) and run `conclave devils -f brief.md`. Read the answers,
   keep the ideas that survive a cheap test, and put them into lane files.

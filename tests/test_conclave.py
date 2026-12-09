@@ -522,20 +522,17 @@ class SpendTests(unittest.TestCase):
                 self.assertEqual(runners.usage(m(runner), log), {"usd": None, "tokens": None, "detail": {}}, runner)
         self.assertEqual(runners.usage(m("claude"), self.tmp / "missing.log")["usd"], None)
 
-    def test_budget_keys_build_on_the_budget_line(self):
-        self.assertEqual(config.dollars_in("2 days, $40 of API calls"), 40)
-        self.assertEqual(config.dollars_in("$1,500.50, a week"), 1500.5)
-        self.assertEqual(config.dollars_in("$2k"), 2000)
-        self.assertIsNone(config.dollars_in("$5 a run, $200 in all"))  # which one? not guessed
-        self.assertIsNone(config.dollars_in("1 H100 for 5 nights"))
+    def test_a_spend_cap_is_opt_in_and_validated(self):
         cfg = self.unit_cfg('budget = "2 days, $40 of API calls"', "budget_usd = 15\nbudget_tokens = 2000000")
-        self.assertEqual((cfg.budget_usd, cfg.budget_from_text, cfg.budget_warn_at), (40, True, 0.8))
+        self.assertEqual((cfg.budget_usd, cfg.budget_warn_at), (0, 0.8))  # a cap is opt-in: the words enforce nothing
+        from conclave import spend
+        self.assertEqual(spend.checks(cfg, "beta", spend.summary(cfg)), [])
         self.assertEqual((cfg.cardinal("alpha").budget_usd, cfg.cardinal("alpha").budget_tokens), (15, 2000000))
         toml = (self.tmp / "repo/conclave.toml")
         base = toml.read_text()
-        toml.write_text(base.replace('budget = "2 days', 'budget_usd = 0\nbudget_warn_at = 0.5\nbudget = "2 days'))
+        toml.write_text(base.replace('budget = "2 days', 'budget_usd = 40\nbudget_warn_at = 0.5\nbudget = "2 days'))
         cfg = config.load(self.tmp / "repo")
-        self.assertEqual((cfg.budget_usd, cfg.budget_from_text, cfg.budget_warn_at), (0, False, 0.5))
+        self.assertEqual((cfg.budget_usd, cfg.budget_warn_at), (40, 0.5))
         for bad in ('budget_warn_at = 1.5\nbudget = "2 days', 'budget_usd = "forty"\nbudget = "2 days',
                     'budget_tokens = -1\nbudget = "2 days'):
             toml.write_text(base.replace('budget = "2 days', bad))
@@ -637,7 +634,7 @@ class SpendTests(unittest.TestCase):
         self.assertIn("solo (claude): paused, budget: solo reached its budget: $1.35 of $1.00", text)
         self.assertIn("spend: $1.35 of $1.00 (135%)", text)
         self.assertIn("spend: no sessions recorded yet", text)
-        self.assertIn("Team spend: $1.35  (no budget enforced)", text)
+        self.assertIn("Team spend: $1.35  (no cap set)", text)
         self.assertIn("cost $0.45", text)
         self.assertIn("- Spend: $1.35 of $1.00 (135%)", cli(root, "watch", "--once").stdout)
 
@@ -651,7 +648,7 @@ class SpendTests(unittest.TestCase):
         self.assertIn("budget warning: solo has used $1.80 of $2.00 (90%)", board_section(cfg, "Pings")[-1])
 
     def test_the_team_budget_pauses_every_lane(self):
-        root, env = self.loop_repo('runner = "claude"', team='budget = "an afternoon, $1 of API calls"')
+        root, env = self.loop_repo('runner = "claude"', team='budget = "an afternoon"\n            budget_usd = 1')
         r = cli(root, "loop", "solo", FAKE_COST="0.6", **env)  # no session limit: only the budget can end this loop
         self.assertEqual(r.returncode, 0, r.stderr)
         cfg = config.load(root)

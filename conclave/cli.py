@@ -112,9 +112,10 @@ def cmd_init(a: argparse.Namespace) -> int:
         f"goal = {q(goal)}",
         f"done_when = {q(done)}",
         f"budget = {q(budget)}",
-        "# The one dollar amount in `budget` is enforced: at that spend every lane is paused and you are told.",
-        "# budget_usd = 40       # set the number yourself (0 = never pause for money); budget_tokens works the same",
-        "# budget_warn_at = 0.8  # you are warned at this fraction of a budget",
+        "# `budget` is words for the agents; nothing is paused for money unless you opt in with a cap below.",
+        "# budget_usd = 40       # optional cap: at this spend every lane is paused and you are told",
+        "# budget_tokens = 0     # optional cap in tokens (use this, or an API-equivalent budget_usd, on a subscription)",
+        "# budget_warn_at = 0.8  # you are warned at this fraction of a cap",
         f"base_branch = {q(base)}",
         "rules = [",
         '  "Test before building: every idea gets a cheap measurement and a pass mark first.",',
@@ -345,10 +346,9 @@ def cmd_doctor(cfg: Config, a: argparse.Namespace) -> int:
 
 def _doctor_budget(cfg: Config) -> None:
     """Says which budgets are enforced, and which lanes they cannot see. Notes, not failures."""
-    team = [spend.money(cfg.budget_usd) + (" (the amount in `budget`; set budget_usd to change it, 0 for none)"
-                                           if cfg.budget_from_text else "")] if cfg.budget_usd else []
+    team = [spend.money(cfg.budget_usd)] if cfg.budget_usd else []
     team += [f"{spend.count(cfg.budget_tokens)} tokens"] if cfg.budget_tokens else []
-    say(f"  {{d}}--{{x}}  team budget: {', '.join(team) if team else 'none enforced (set [conclave] budget_usd)'}")
+    say(f"  {{d}}--{{x}}  spend cap: {', '.join(team) if team else 'none (opt in with [conclave] budget_usd or budget_tokens)'}")
     for c in cfg.cardinals:
         reports = runners.SPEND_REPORTS.get(c.runner)
         usd, tokens = c.budget_usd or cfg.budget_usd, c.budget_tokens or cfg.budget_tokens
@@ -713,7 +713,7 @@ def cmd_status(cfg: Config, a: argparse.Namespace) -> int:
     col = "r" if used >= 1 else "y" if sp["warn_at"] and used >= sp["warn_at"] else "x"
     say(f"{{b}}Team spend{{x}}: {{{col}}}{sp['text']}{{x}}"
         + (f"  {{d}}(cost unknown for: {', '.join(sp['unknown_lanes'])}){{x}}" if sp["unknown_lanes"] else "")
-        + ("" if sp["budget_usd"] or sp["budget_tokens"] else "  {d}(no budget enforced){x}"))
+        + ("" if sp["budget_usd"] or sp["budget_tokens"] else "  {d}(no cap set){x}"))
     if d["asks"]:
         say("{b}Waiting on the Pope{x}  {d}(conclave answer <id> \"...\"){x}")
         for m in d["asks"]:
