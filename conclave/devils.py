@@ -63,6 +63,10 @@ def ask_one(cfg: Config, d: Member, brief: str, ctx: str) -> tuple[str, dict | N
                 out = obj["result"].strip()
         except ValueError:
             pass  # not JSON (an older CLI, or an error message): keep what it printed
+    elif d.runner == "agy":  # --output-format json: {"status": "SUCCESS", "response": "<the answer>", "usage": ...}
+        res = runners.agy_result(out)
+        if res and isinstance(res.get("response"), str):
+            out = res["response"].strip()
     return (out if p.returncode == 0 and out else f"(failed, exit {p.returncode})\n{out}\n{p.stderr[-2000:]}"), use
 
 

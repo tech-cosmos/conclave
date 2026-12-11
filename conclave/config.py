@@ -47,7 +47,7 @@ class Member:
 
     name: str
     role: str  # "dean" | "cardinal" | "devil"
-    runner: str  # claude | codex | gemini | opencode | aider | api | custom
+    runner: str  # claude | codex | gemini | agy | opencode | aider | api | custom
     model: str | None = None
     provider: str | None = None
     lane: str = ""

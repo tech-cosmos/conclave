@@ -12,7 +12,10 @@ uv tool install conclave-team   # or: pipx install conclave-team (the command is
 conclave --version
 ```
 Needs Python 3.11+ and git, plus at least one agent CLI for the Cardinals:
-`claude` (Claude Code), `codex`, `gemini`, `opencode` or `aider`. Each must be logged in **by the user**.
+`claude` (Claude Code), `codex`, `gemini`, `agy`, `opencode` or `aider`. Each must be logged in **by the user**.
+`gemini` is Gemini CLI on a Gemini API key. `agy` is Google's Antigravity CLI on a Google AI Pro / Ultra
+subscription: the user signs in with `agy login` (`--no-browser` on a headless box), and `conclave doctor`
+checks it with `agy login --status`.
 
 ## 2. Create the config
 
@@ -23,7 +26,7 @@ It detects installed CLIs and API keys and writes `conclave.toml` plus `.conclav
 ## 3. Wire roles to models: the two ideas
 
 - **runner** = the program that runs the role. Cardinals need tools, so they use an agent CLI:
-  `claude | codex | gemini | opencode | aider | custom`. Devils can be `api` (a plain chat call, no tools)
+  `claude | codex | gemini | agy | opencode | aider | custom`. Devils can be `api` (a plain chat call, no tools)
   or any agent CLI (run read-only).
 - **provider** = where the model lives, and which env var has the key. `kind = "openai"` covers any
   OpenAI-compatible URL; `kind = "anthropic"` covers Anthropic and Anthropic-compatible gateways.
@@ -82,6 +85,11 @@ name = "tests"
 runner = "codex"
 model = "gpt-5-codex"
 
+[[cardinals]]                 # Antigravity CLI with a Google AI Pro / Ultra sign-in
+name = "ui"
+runner = "agy"
+model = "gemini-4-neon-medium"  # `agy models` lists the ids; the effort is part of the id
+
 [[cardinals]]                 # opencode with any OpenRouter model
 name = "docs"
 runner = "opencode"
@@ -101,6 +109,11 @@ persona = "a performance engineer who distrusts micro-benchmarks"
 [[devils]]                    # an agent CLI as a Devil: can read the repo (read-only)
 name = "codex-devil"
 runner = "codex"
+
+[[devils]]                    # agy in plan mode: reads the repo, writes nothing. Neon makes a sharp Devil.
+name = "neon"
+runner = "agy"
+model = "gemini-4-neon-high"
 ```
 
 Model names are whatever that runner/provider accepts. When unsure, leave `model` out to use the CLI's default.
@@ -192,7 +205,7 @@ budget_tokens = 3000000  # optional, per Cardinal: the same in tokens
 - **Raising a budget is the Pope's decision.** Ask them (`conclave ask`), edit `conclave.toml`, then
   `conclave start [name]`. Running loops read the new numbers at their next session.
 - What can be enforced depends on the runner: `claude` reports USD (and tokens), so `budget_usd` works;
-  `codex` reports tokens only, so give Codex lanes a `budget_tokens`; `gemini`, `opencode`, `aider` and
+  `codex` and `agy` report tokens only, so give those lanes a `budget_tokens`; `gemini`, `opencode`, `aider` and
   `custom` report nothing Conclave reads, so their sessions show as `unknown` and no budget stops them.
   `conclave doctor` names the lanes a budget cannot see. For those, and as the hard stop for all, set a
   spending limit with the provider.

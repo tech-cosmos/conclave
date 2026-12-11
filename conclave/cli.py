@@ -100,9 +100,9 @@ def cmd_init(a: argparse.Namespace) -> int:
     devil_rows = []
     for env, pname, kind, url, model in keys[:2]:
         devil_rows.append((f"{pname}-devil", "api", pname, model))
-    for r in ("codex", "gemini"):
+    for r in ("agy", "codex", "gemini"):
         if r in installed and len(devil_rows) < 3 and r != default_runner:
-            devil_rows.append((f"{r}-devil", r, None, None))
+            devil_rows.append((f"{r}-devil", r, None, DEVIL_MODELS.get(r)))
 
     lines = [
         "# Conclave: a managed agent team. Docs: https://github.com/tech-cosmos/conclave",
@@ -143,8 +143,8 @@ def cmd_init(a: argparse.Namespace) -> int:
         f"runner = {q(default_runner)}",
         "",
         "# ---- Cardinals: one lane each, own branch (conclave/<name>), headless sessions in a loop.",
-        "# runner: claude | codex | gemini | opencode | aider | custom.  provider = \"...\" points it at another API.",
-        "# budget_usd = 15 on a Cardinal pauses that lane alone at $15 (claude reports USD; codex only budget_tokens).",
+        "# runner: claude | codex | gemini | agy | opencode | aider | custom.  provider = \"...\" points it at another API.",
+        "# budget_usd = 15 on a Cardinal pauses that lane alone at $15 (claude reports USD; codex, agy only budget_tokens).",
     ]
     for cname, lane, runner, model in cards:
         lines += ["[[cardinals]]", f"name = {q(cname)}", f"lane = {q(lane)}", f"runner = {q(runner)}"]
@@ -209,7 +209,8 @@ def count_primes(n):
     return sum(1 for k in range(2, n) if all(k % d for d in range(2, k)))
 t = time.perf_counter(); r = count_primes(6000); print(f"primes={r} seconds={time.perf_counter()-t:.3f}")
 '''
-CHEAP_MODELS = {"claude": "haiku", "codex": "gpt-5-mini", "gemini": "gemini-2.5-flash"}
+DEVIL_MODELS = {"agy": "gemini-4-neon-high"}  # a Devil worth asking; the others use their CLI's default
+CHEAP_MODELS = {"claude": "haiku", "codex": "gpt-5-mini", "gemini": "gemini-2.5-flash", "agy": "gemini-4-neon-low"}
 
 
 def _run_slow(path: Path) -> str:
@@ -294,6 +295,7 @@ def cmd_demo(a: argparse.Namespace) -> int:
 
 def cmd_doctor(cfg: Config, a: argparse.Namespace) -> int:
     bad = 0
+    signed_in: dict[str, bool] = {}
 
     def line(ok: bool, what: str, hint: str = "") -> None:
         nonlocal bad
@@ -323,6 +325,9 @@ def cmd_doctor(cfg: Config, a: argparse.Namespace) -> int:
         else:
             line(runners.is_installed(m), f"{m.role} {m.name}: runner {m.runner}",
                  f"install `{runners.binary_for(m)}` or pick another runner")
+        if m.runner == "agy" and runners.is_installed(m) and "agy" not in signed_in:
+            signed_in["agy"] = _agy_signed_in()
+            line(signed_in["agy"], "agy is signed in", "run `agy login` (or `agy login --no-browser` on a headless box)")
         if m.role == "cardinal" and m.runner == "api":
             line(False, f"cardinal {m.name}: runner api has no tools", "use opencode/aider/claude/codex")
         p = cfg.provider_for(m)
@@ -343,6 +348,15 @@ def cmd_doctor(cfg: Config, a: argparse.Namespace) -> int:
                 line(False, f"{m.provider} / {m.model}", str(e)[:200])
     say(f"\n{'{g}All good.{x}' if not bad else f'{{r}}{bad} problem(s).{{x}}'}")
     return 1 if bad else 0
+
+
+def _agy_signed_in() -> bool:
+    """`agy login --status` exits 0 when signed in: an exact check that calls no model."""
+    try:
+        return subprocess.run(["agy", "login", "--status"], capture_output=True, stdin=subprocess.DEVNULL,
+                              timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def _doctor_budget(cfg: Config) -> None:
@@ -1522,12 +1536,15 @@ def cmd_dean(cfg: Config, a: argparse.Namespace) -> int:
     prompt = (f"You are the Dean of the Conclave \"{cfg.name}\". Read {cfg.workdir}/DEAN.md and follow it. "
               "Start by checking `conclave status` and asking the Pope (me) anything the checklist is missing.")
     r = cfg.dean.runner
-    argv = {"claude": ["claude"], "codex": ["codex"], "gemini": ["gemini", "-i"], "opencode": ["opencode", "--prompt"]}.get(r)
+    # (the command, the flag that takes the first prompt): that flag goes last, so it takes the prompt as its value
+    argv, first = {"claude": (["claude"], []), "codex": (["codex"], []), "gemini": (["gemini"], ["-i"]),
+                   "agy": (["agy"], ["-i"]), "opencode": (["opencode"], ["--prompt"])}.get(r, (None, []))
     if not argv:
         say(f"Open your agent and paste:\n\n{prompt}")
         return 0
     if cfg.dean.model:
         argv += ["--model" if r != "codex" else "-m", cfg.dean.model]
+    argv += first
     from conclave.providers import provider_env
     os.environ.update(provider_env(cfg.provider_for(cfg.dean)))
     os.environ.update(CONCLAVE_NAME="dean", CONCLAVE_ROLE="dean", CONCLAVE_SESSION="dean")
