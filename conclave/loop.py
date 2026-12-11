@@ -47,7 +47,9 @@ SESSION_PROMPT = (
 )
 
 AUTH_RE = re.compile(r"not logged in|please run /login|invalid api key|invalid x-api-key|authentication[_ ]error|"
-                     r"unauthorized|oauth token (has )?expired|missing api key|no api key", re.I)
+                     r"unauthorized|oauth token (has )?expired|missing api key|no api key|"
+                     r"not signed in|please sign in|authentication required|"
+                     r"eligibility check failed", re.I)
 LIMIT_RE = re.compile(r"usage limit|rate[_ -]?limit|limit reached|quota|too many requests|overloaded|\b429\b", re.I)
 
 # What an agent CLI exports for its own session; a loop started from inside one must not inherit it.

@@ -112,6 +112,13 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(argv, ["opencode", "run", "-m", "openrouter/qwen/qwen3-coder", "PROMPT"])
         argv, _ = runners.build(cfg, cfg.devils[1], "PROMPT", mode="advise")
         self.assertIn("read-only", argv)
+        agy = config.Member("neon", "cardinal", "agy", model="gemini-4-neon-high", args=["--effort", "high"])
+        argv, _ = runners.build(cfg, agy, "PROMPT")
+        self.assertEqual(argv, ["agy", "--dangerously-skip-permissions", "--output-format", "stream-json",
+                                "--model", "gemini-4-neon-high", "--effort", "high", "-p", "PROMPT"])
+        argv, _ = runners.build(cfg, config.Member("neon", "devil", "agy"), "PROMPT", mode="advise")
+        self.assertEqual(argv, ["agy", "--mode", "plan", "--output-format", "json", "-p", runners.AGY_ADVISE_NOTE + "PROMPT"])
+        self.assertNotIn("--dangerously-skip-permissions", argv)  # with it, plan mode would only be a request
         with self.assertRaises(config.ConfigError):
             runners.build(cfg, cfg.devils[0], "PROMPT")  # api runner cannot work as an agent
 
@@ -373,6 +380,11 @@ class FeedbackTests(unittest.TestCase):
         log = self.tmp / "s.log"
         log.write_text("Not logged in · Please run /login\n")
         self.assertEqual(loop.diagnose(1, True, log), "auth failed")
+        for agy in ("Error: not signed in; run 'antigravity login' to sign in",  # what agy prints signed out
+                    "Authentication required. Please visit the URL to log in:\nError: authentication timed out.",
+                    "Error: Eligibility check failed: Your current account is not eligible for Antigravity."):
+            log.write_text(agy + "\n")
+            self.assertEqual(loop.diagnose(1, True, log), "auth failed", agy)
         self.assertEqual(loop.diagnose(-1, False, log), "timed out")
 
 
@@ -443,6 +455,23 @@ CLAUDE_LOG = "\n".join([
 
 # How `codex exec` ends its output: one total, no price.
 CODEX_LOG = "OpenAI Codex v0.167.2\n--------\nmodel: gpt-6.1-sol\n--------\ncodex\nDone.\ntokens used\n37,633\nDone.\n"
+
+# What `agy --output-format stream-json -p` prints (agy 1.5.28, cut): usage per step, then a result event whose
+# usage is the run's total. total_tokens is input + output; thinking and cache reads are counted apart.
+AGY_LOG = "\n".join([
+    '{"event":"init","conversation_id":"c","init":{"model":"gemini-4-neon-low","cwd":"/tmp/w"}}',
+    '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response",'
+    '"usage":{"input_tokens":13424,"output_tokens":173,"thinking_tokens":132,"cache_read_tokens":0,"total_tokens":13597}}}',
+    '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"write_file"}}',
+    '{"event":"result","result":{"conversation_id":"c","status":"SUCCESS","response":"Created hello.txt.\\n",'
+    '"num_turns":1,"usage":{"input_tokens":18001,"output_tokens":341,"thinking_tokens":188,"cache_read_tokens":22777,'
+    '"total_tokens":18342}}}',
+]) + "\n"
+
+# What `agy --mode plan --output-format json -p` prints: one object, the answer in `response`.
+AGY_JSON = ('{"conversation_id":"c","status":"SUCCESS","response":"Empty input divides by zero.\\n","duration_seconds":8.2,'
+            '"num_turns":1,"usage":{"input_tokens":16514,"output_tokens":438,"thinking_tokens":307,'
+            '"cache_read_tokens":12169,"total_tokens":16952}}\n')
 
 # A stand-in for the claude binary: one commit, then the result event a real session ends with.
 FAKE_CLAUDE = textwrap.dedent("""\
@@ -516,6 +545,12 @@ class SpendTests(unittest.TestCase):
         self.assertEqual(runners.usage(m("claude"), log), {"usd": None, "tokens": None, "detail": {}})
         log.write_text(CODEX_LOG)
         self.assertEqual(runners.usage(m("codex"), log), {"usd": None, "tokens": 37633, "detail": {}})
+        log.write_text(AGY_LOG)
+        self.assertEqual(runners.usage(m("agy"), log), {"usd": None, "tokens": 18342, "detail": {
+            "input": 18001, "output": 341, "thinking": 188, "cache_read": 22777}})
+        self.assertEqual(runners.usage_text(m("agy"), AGY_JSON)["tokens"], 16952)
+        for text in (CLAUDE_LOG, CODEX_LOG, "Error: not signed in\n"):  # nothing agy wrote: unknown
+            self.assertEqual(runners.usage_text(m("agy"), text), {"usd": None, "tokens": None, "detail": {}})
         for text in (CLAUDE_LOG, CODEX_LOG):  # these print no spend Conclave can read: unknown, whatever the text holds
             log.write_text(text)
             for runner in ("gemini", "opencode", "aider", "custom"):
@@ -709,6 +744,22 @@ class SpendTests(unittest.TestCase):
         self.assertEqual((use["usd"], use["tokens"]), (0.3, 15))
         argv, _ = runners.build(cfg, claude_devil, "P", mode="advise")
         self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+
+    def test_an_agy_devil_answers_with_its_response_and_reports_tokens(self):
+        from conclave import devils
+        bin_ = self.tmp / "bin"
+        bin_.mkdir()
+        (bin_ / "agy").write_text(f"#!/bin/bash\ncat <<'EOF'\n{AGY_JSON}EOF\n")
+        (bin_ / "agy").chmod(0o755)
+        cfg = self.unit_cfg()
+        path = os.environ["PATH"]
+        os.environ["PATH"] = f"{bin_}{os.pathsep}{path}"
+        try:
+            answer, use = devils.ask_one(cfg, config.Member("neon", "devil", "agy"), "brief", "ctx")
+        finally:
+            os.environ["PATH"] = path
+        self.assertEqual(answer, "Empty input divides by zero.")
+        self.assertEqual(use["tokens"], 16952)
 
     def test_a_runner_that_reports_nothing_is_unknown_never_zero(self):
         runner = f'runner = "custom"\ncommand = ["{self.tmp}/bin/agent.sh", "{{prompt}}"]'

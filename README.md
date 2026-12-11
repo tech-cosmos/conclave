@@ -31,7 +31,7 @@ veto**, so it's an **agent team you manage**:
 |---|---|---|---|
 | <img src="https://raw.githubusercontent.com/tech-cosmos/conclave/main/docs/images/role-pope.jpg" width="72"> | **Pope** | **you** | Sets the goal, the finish line, the budget and the rules. Says yes or no to the big stuff. Gets pinged only for wins, decisions and "done". |
 | <img src="https://raw.githubusercontent.com/tech-cosmos/conclave/main/docs/images/role-dean.jpg" width="72"> | **Dean** | your agent (Claude Code, Codex...) with the `conclave` skill | Splits the work into lanes, starts and pauses Cardinals, **verifies every claimed win**, merges, keeps the board, and calls the Devils when the team is stuck. |
-| <img src="https://raw.githubusercontent.com/tech-cosmos/conclave/main/docs/images/role-cardinal.jpg" width="72"> | **Cardinals** | headless agent CLIs: `claude`, `codex`, `gemini`, `opencode`, `aider`, or your own | One lane each, on their own branch. Fresh short sessions in a loop. **Test before building.** Commits state the measured numbers. |
+| <img src="https://raw.githubusercontent.com/tech-cosmos/conclave/main/docs/images/role-cardinal.jpg" width="72"> | **Cardinals** | headless agent CLIs: `claude`, `codex`, `gemini`, `agy`, `opencode`, `aider`, or your own | One lane each, on their own branch. Fresh short sessions in a loop. **Test before building.** Commits state the measured numbers. |
 | <img src="https://raw.githubusercontent.com/tech-cosmos/conclave/main/docs/images/role-devil.jpg" width="72"> | **Devils** | *different* models, via any API | Devil's advocates. They get the team's real numbers and argue back: what's wrong with the plan, what nobody tried, what to stop doing. |
 
 > **Born in a GPU kernel competition.** The Conclave ran three Cardinals for five nights on one shared
@@ -87,8 +87,10 @@ Not on Claude Code? Copy `skills/conclave` and `skills/conclave-setup` into your
 Every role is a few lines in `conclave.toml`. Two ideas:
 
 - **runner**: the program that plays the role. Cardinals need tools, so they use an agent CLI
-  (`claude`, `codex`, `gemini`, `opencode`, `aider`, or `custom`). Devils can also be `api`: a plain
-  chat call with no tools, which is the cheapest way to get a different brain.
+  (`claude`, `codex`, `gemini`, `agy`, `opencode`, `aider`, or `custom`). Devils can also be `api`: a plain
+  chat call with no tools, which is the cheapest way to get a different brain. `gemini` is Gemini CLI on a
+  Gemini API key; `agy` is Google's Antigravity CLI on a Google AI Pro / Ultra sign-in (`agy login`), which
+  also serves Claude models (`agy models` lists them).
 - **provider**: where the model lives, and which env var holds the key. `kind = "openai"` covers any
   OpenAI-compatible URL (OpenAI, OpenRouter, Gemini, DeepSeek, Groq, Ollama, vLLM...). `kind = "anthropic"`
   covers Anthropic and Anthropic-compatible gateways. Set `provider` on a Cardinal and Conclave points
@@ -133,6 +135,11 @@ persona = "a database engineer who thinks every latency problem is a missing ind
 [[devils]]                     # an agent CLI as a Devil, run read-only so it can look at the code
 name = "codex-devil"
 runner = "codex"
+
+[[devils]]                     # Gemini on a Google AI Pro sign-in, in agy's plan mode (writes nothing)
+name = "neon"
+runner = "agy"
+model = "gemini-4-neon-high"   # the effort is part of the id: -low, -medium, -high, -xhigh
 ```
 
 Rule of thumb: **put the strongest model on the hardest lane, cheap models on mechanical lanes, and make
@@ -312,6 +319,7 @@ What each runner reports, in the form Conclave starts it:
 |---|---|---|
 | `claude` | USD and tokens | the final `result` event of its stream-json transcript (`total_cost_usd`). It is Claude Code's own figure at list prices: on a subscription login it is what the API would have charged, and with a non-Anthropic `provider` it may not match that provider's bill. |
 | `codex` | tokens only | the `tokens used` line that ends `codex exec`. Only `budget_tokens` can stop a Codex lane. |
+| `agy` | tokens only | the `usage` of the final result (`--output-format stream-json` for a Cardinal, `json` for a Devil): `total_tokens`, which is input plus output. Thinking and cache-read tokens are recorded in the detail but not in the total. On a subscription the real limit is the plan's five-hour and weekly quota (`agy usage`). |
 | `gemini`, `opencode`, `aider`, `custom` | unknown | Conclave does not read spend from these yet (`gemini -p` prints none in text mode). Their sessions are recorded and shown as **unknown**, never as $0, and no budget can stop them: use your provider's own spending limit for these lanes. |
 
 **On a subscription login** (Claude Max and the like) no money is charged per session, so the dollars in
@@ -413,11 +421,11 @@ job is never counted twice.
 ## Safety
 
 Cardinals run unattended **with full permissions in their worktree** (`claude --dangerously-skip-permissions`,
-`codex --dangerously-bypass-approvals-and-sandbox`, `gemini --yolo`). That's what makes overnight runs
+`codex --dangerously-bypass-approvals-and-sandbox`, `gemini --yolo`, `agy --dangerously-skip-permissions`). That's what makes overnight runs
 possible, and it also means they can run any command your user can. **Run Conclaves in a container, VM or
 cloud sandbox** unless you trust the repo and the lanes. Keep secrets out of the box. If you pay per token,
 set a [spend cap](#budgets): Conclave pauses the team when it is reached, for the lanes whose runner reports its spend (`claude` in USD,
-`codex` in tokens) and for the Devils. It checks between sessions and cannot see the other runners or the Dean, so keep
+`codex` and `agy` in tokens) and for the Devils. It checks between sessions and cannot see the other runners or the Dean, so keep
 a spending limit on your provider dashboards as the hard stop. Devils that run on an agent CLI are started
 read-only.
 
@@ -425,8 +433,9 @@ read-only.
 
 `v0.3`: the loop, the board, the Devils, the skills, and local and remote compute all work. They're covered by
 tests that use a stand-in agent (`python -m unittest discover tests`), and were checked end to end with real
-Claude Code Cardinals and OpenRouter Devils. Cost tracking per Cardinal with a budget pause is in (USD for
-`claude`, tokens for `codex`; the other runners are recorded as unknown). Next up: a live web view of the board,
+Claude Code Cardinals and OpenRouter Devils, and in `v0.3.2` with `agy` Cardinals and Devils on a Google AI Pro
+sign-in. Cost tracking per Cardinal with a budget pause is in (USD for `claude`, tokens for `codex` and `agy`; the
+other runners are recorded as unknown). Next up: a live web view of the board,
 spend for the remaining runners, and first-class Daytona/Modal backends. Issues and PRs are welcome.
 
 ## License
