@@ -433,8 +433,9 @@ read-only.
 
 `v0.3`: the loop, the board, the Devils, the skills, and local and remote compute all work. They're covered by
 tests that use a stand-in agent (`python -m unittest discover tests`), and were checked end to end with real
-Claude Code Cardinals and OpenRouter Devils. Cost tracking per Cardinal with a budget pause is in (USD for
-`claude`, tokens for `codex`; the other runners are recorded as unknown). Next up: a live web view of the board,
+Claude Code Cardinals and OpenRouter Devils, and in `v0.3.2` with `agy` Cardinals and Devils on a Google AI Pro
+sign-in. Cost tracking per Cardinal with a budget pause is in (USD for `claude`, tokens for `codex` and `agy`; the
+other runners are recorded as unknown). Next up: a live web view of the board,
 spend for the remaining runners, and first-class Daytona/Modal backends. Issues and PRs are welcome.
 
 ## License
