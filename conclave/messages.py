@@ -1,7 +1,7 @@
 """Direct messages between roles, and questions that wait for the Pope.
 
 .conclave/messages.json holds a list of:
-  {id, kind: "tell" | "ask", from, to, text, at, acked, delivered, answer, answered_by, answered_at}
+  {id, kind: "tell" | "ask", from, to, text, at, acked, delivered, answer, answered_by, answered_at[, recommend]}
 
 A `tell` is put into the recipient's next session prompt and stays in `conclave status` until the
 recipient runs `conclave ack <id>`. An `ask` is open until `conclave answer <id> "..."`; the answer is
@@ -39,12 +39,14 @@ def all_(cfg: Config) -> list[dict]:
         return _read(cfg)
 
 
-def add(cfg: Config, kind: str, sender: str, to: str, text: str) -> dict:
+def add(cfg: Config, kind: str, sender: str, to: str, text: str, recommend: str = "") -> dict:
     with board_lock(cfg):
         items = _read(cfg)
         m = {"id": max([i["id"] for i in items], default=0) + 1, "kind": kind, "from": sender, "to": to,
              "text": " ".join(text.split()), "at": utcnow(), "acked": False, "delivered": None,
              "answer": None, "answered_by": None, "answered_at": None}
+        if recommend:  # an ask may carry what the asker would do, so the human can answer "yes"
+            m["recommend"] = " ".join(recommend.split())
         items.append(m)
         _write(cfg, items)
         return m

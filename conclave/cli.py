@@ -12,13 +12,13 @@ import sys
 import time
 from pathlib import Path
 
-from conclave import (__version__, devils, gates, jobs, loop, messages, notify, peers, registry, runners, scan, spend,
-                      waits)
+from conclave import (__version__, devils, gates, jobs, loop, messages, notify, peers, registry, runners, scan, seat,
+                      spend, waits)
 from conclave.config import CONFIG_NAME, NAME_RE, ConfigError, Config, find_root, load, parse_env
 from conclave.providers import ProviderError, chat
 from conclave.workspace import (BOARD_SECTIONS, LANE_PLACEHOLDER, board_entries, board_new, board_post, board_section,
-                                branch, git, has_remote, is_git_repo, lane_file, scaffold, section_name, unpushed,
-                                utcnow, worktree)
+                                branch, git, has_remote, is_git_repo, lane_file, local_time, scaffold, section_name,
+                                strip_lead_time, unpushed, utcnow, worktree)
 
 C = {"b": "\033[1m", "d": "\033[2m", "r": "\033[31m", "g": "\033[32m", "y": "\033[33m", "x": "\033[0m"}
 if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
@@ -125,6 +125,7 @@ def cmd_init(a: argparse.Namespace) -> int:
         "",
         "[pope]",
         'notify = "desktop"   # none | desktop | ntfy:<topic> | command:<shell cmd using {message}>',
+        '# tz = "America/New_York"   # show board times in your timezone (they are stored in UTC)',
         "",
         "# ---- Providers: where models live. kind = openai (any OpenAI-compatible URL) or anthropic.",
     ]
@@ -444,8 +445,12 @@ def cmd_start(cfg: Config, a: argparse.Namespace) -> int:
         pid = loop.alive(cfg, n)
         if pid:
             st = loop.read_state(cfg, n)
+            stuck = _stuck(st)
             if st.get("running"):
                 say(f"  {n}: already running (pid {pid}), in session {st.get('sessions')}")
+            elif stuck:
+                say(f"  {{r}}{n}: its loop (pid {pid}) is not sleeping, it is stuck {stuck}{{x}}, so it cannot be woken. "
+                    f"`conclave restart {n}` replaces the loop.")
             else:
                 loop.wake_path(cfg, n).touch()
                 say(f"  {n}: already running (pid {pid}); woken, its next session starts now")
@@ -459,6 +464,40 @@ def cmd_start(cfg: Config, a: argparse.Namespace) -> int:
         _confirm_started(cfg, started)
         board_post(cfg, "Results", "conclave", f"started {', '.join(started)}")
     return 0
+
+
+STUCK_S = 600  # a loop that spends this long on one step between sessions (a pull, a push) is stuck
+
+
+def _stuck(st: dict) -> str:
+    """'pushing for 41m' when the loop has been on one step between sessions for too long; '' otherwise."""
+    if st.get("running") or st.get("next_wake_ts") or not st.get("step_ts"):
+        return ""
+    ran = time.time() - st["step_ts"]
+    return f"{st.get('step', 'between sessions')} for {dur(ran)}" if ran > STUCK_S else ""
+
+
+def cmd_restart(cfg: Config, a: argparse.Namespace) -> int:
+    """Replaces a lane's loop: for a loop that is alive but not moving. A running session is left alone unless --now."""
+    names = _names(cfg, a.names)
+    for n in names:
+        pid, st = loop.alive(cfg, n), loop.read_state(cfg, n)
+        if pid and st.get("running") and not a.now:
+            say(f"  {n}: session {st.get('sessions')} is running; it was not touched. `conclave restart {n} --now` "
+                "kills it too.")
+            continue
+        if pid:
+            loop.kill(cfg, n)
+            for _ in range(50):
+                if not loop.alive(cfg, n):
+                    break
+                time.sleep(0.2)
+            else:
+                os.kill(pid, 9)
+            loop.pid_path(cfg, n).unlink(missing_ok=True)
+            say(f"  {n}: stopped loop {pid}" + (f" (it was stuck {_stuck(st)})" if _stuck(st) else ""))
+    started = [n for n in names if not loop.alive(cfg, n)]
+    return cmd_start(cfg, argparse.Namespace(names=started)) if started else 0
 
 
 def _confirm_started(cfg: Config, started: dict[str, int], wait_s: float = 3.0) -> None:
@@ -577,7 +616,10 @@ def _lane_state(cfg: Config, st: dict, pid: int | None, paused: bool, is_retired
             return "working", f"session {st.get('sessions')} running for {dur(ran)}"
         nw = st.get("next_wake_ts")
         if nw is None:
-            return "sleeping", "next session starting"
+            stuck = _stuck(st)
+            if stuck:
+                return "stalled", f"its loop (pid {pid}) is stuck {stuck}; `conclave restart` replaces it"
+            return "sleeping", f"between sessions: {st['step']}" if st.get("step") else "next session starting"
         if now > nw + 120:
             return "stalled", f"its next session is {dur(now - nw)} overdue (loop pid {pid} alive but not moving)"
         if st.get("waiting_for"):
@@ -609,7 +651,7 @@ def _last_session(st: dict) -> str:
         ls = st["last_spend"]
         cost = ", cost " + (spend.money(ls["usd"]) if ls["usd"] is not None else
                             f"{spend.count(ls['tokens'])} tokens" if ls["tokens"] is not None else "unknown")
-    return f"{res} after {dur(st['last_duration_s'])}{ago}{cost}"
+    return f"{res} after {dur(st.get('last_duration_s', 0))}{ago}{cost}"
 
 
 def status_data(cfg: Config, all_: bool = False) -> dict:
@@ -674,6 +716,7 @@ def status_data(cfg: Config, all_: bool = False) -> dict:
     out["outbox"] = peers.outbox(cfg)
     out["jobs"] = [j for j in jobs.all_(cfg) if j["state"] in jobs.OPEN]
     out["providers"] = spend.ledger(cfg)
+    out["approvals"] = [{k: v for k, v in ap.items() if k != "history"} for ap in seat.approvals(cfg, live_only=True)]
     out["claims"] = board_section(cfg, "Claims")
     out["requests"] = board_section(cfg, "Requests")
     out["pings"] = board_section(cfg, "Pings")[-3:]
@@ -777,6 +820,11 @@ def cmd_status(cfg: Config, a: argparse.Namespace) -> int:
         say("{b}Provider spend{x}  {d}(recorded by hand: conclave spend <provider> <amount>){x}")
         for r in d["providers"]:
             say("  " + spend.ledger_text(r))
+    if d["approvals"]:
+        say("{b}Approvals in force{x}  {d}(conclave approve){x}")
+        for ap in d["approvals"]:
+            low = ap["left"] is not None and ap["budget"] and ap["left"] <= 0.2 * ap["budget"]
+            say(f"  {'{y}' if low else ''}{seat.approval_text(ap)}{'{x}' if low else ''}")
     if d["locks"]:
         say("{b}Locks{x}")
         for name, rows in d["locks"].items():
@@ -851,7 +899,8 @@ def watch_report(cfg: Config) -> tuple[str, str]:
             ("Outbox (waiting for your approval)", [f"#{o['id']} {o['from']} -> {o['to']}: {o['text'][:200]}" for o in d["outbox"]]),
             ("Jobs", [jobs.describe(j) for j in d["jobs"]]),
             ("Slots", [f"{n}: {_slot_text(s)}" for n, s in d["slots"].items()]),
-            ("Provider spend", [spend.ledger_text(r) for r in d["providers"]])):
+            ("Provider spend", [spend.ledger_text(r) for r in d["providers"]]),
+            ("Approvals in force", [seat.approval_text(ap) for ap in d["approvals"]])):
         if rows:
             lines += ["", f"## {title}", "", *[f"- {r.strip()}" for r in rows]]
     if d["spend"]["devils"]["sessions"]:
@@ -885,7 +934,7 @@ def _plain(s: str) -> str:
 
 def _steward(cfg: Config) -> None:
     """What `watch` does each cycle besides reporting: read the peers' comments, act on overdue results."""
-    for step in (peers.sync, peers.fire_due):
+    for step in (peers.sync, peers.fire_due, seat.fire_reminders):
         try:
             step(cfg)
         except Exception as e:  # GitHub down, gh logged out: say so and keep watching
@@ -1027,8 +1076,43 @@ def cmd_board(cfg: Config, a: argparse.Namespace) -> int:
         if section == "Pings":
             raise ConfigError("to ping the Pope use `conclave ping \"...\"` (it also logs under Pings)")
         who = whoami(cfg, a.sender, "pope" if section == "Pope's decisions" else "dean")
+        _, dropped = strip_lead_time(" ".join(" ".join(a.text).split()))
         board_post(cfg, section, who, " ".join(a.text))
+        if dropped:
+            say(f"{{d}}dropped the hand-typed time {dropped!r}: the board stamps every post itself{{x}}")
         return 0
+    tz = a.tz if a.tz is not None else cfg.pope.tz
+
+    def keep(e: dict) -> bool:
+        return (not section or e["section"] == section) and (not a.author or e["from"] == a.author)
+
+    def show(e: dict) -> None:
+        text = e["text"] if not a.width or len(e["text"]) <= a.width else e["text"][:a.width] + " …"
+        if a.json:
+            print(json.dumps({k: e[k] for k in ("section", "at", "from", "text", "archived")}), flush=True)
+        else:
+            print(f"{local_time(e['at'], tz) or '(no time)':17} [{e['section']}] {e['from'] or '?'}: {text}", flush=True)
+    if a.follow:  # one line per new post, as it is posted: a watcher a session can leave running
+        seen = {e["id"] for e in board_entries(cfg)}
+        if a.since == "last":
+            for e in board_new(cfg, whoami(cfg, a.sender, "pope"), peek=a.peek):
+                if keep(e):
+                    show(e)
+        elif a.since:
+            t = waits.stamp(waits.parse_time(a.since, past=True))
+            for e in board_entries(cfg, archive=True):
+                if e["at"][:16] >= t[:16] and keep(e):
+                    show(e)
+        try:
+            while True:
+                time.sleep(a.every)
+                for e in board_entries(cfg):
+                    if e["id"] not in seen:
+                        seen.add(e["id"])
+                        if keep(e):
+                            show(e)
+        except KeyboardInterrupt:
+            return 0
     # read: every section in time order, or what is new
     if a.since == "last":
         entries = board_new(cfg, whoami(cfg, a.sender, "pope"), peek=a.peek)
@@ -1037,18 +1121,14 @@ def cmd_board(cfg: Config, a: argparse.Namespace) -> int:
         if a.since:
             t = waits.stamp(waits.parse_time(a.since, past=True))
             entries = [e for e in entries if e["at"][:16] >= t[:16]]
-    if section:
-        entries = [e for e in entries if e["section"] == section]
-    if a.author:
-        entries = [e for e in entries if e["from"] == a.author]
+    entries = [e for e in entries if keep(e)]
     if a.n:
         entries = entries[-a.n:]
     if a.json:
         print(json.dumps([{k: e[k] for k in ("section", "at", "from", "text", "archived")} for e in entries], indent=1))
         return 0
     for e in entries:
-        text = e["text"] if not a.width or len(e["text"]) <= a.width else e["text"][:a.width] + " …"
-        print(f"{e['at'] or '(no time)':17} [{e['section']}] {e['from'] or '?'}: {text}")
+        show(e)
     if not entries and a.since:
         say("{d}nothing new{x}")
     return 0
@@ -1103,8 +1183,11 @@ def cmd_ask(cfg: Config, a: argparse.Namespace) -> int:
     who = whoami(cfg, a.sender)
     if a.wait:
         my_lane(cfg, "ask --wait")
-    m = messages.add(cfg, "ask", who, "pope", " ".join(a.text))
-    how = notify.ping(cfg, f"{who} asks (#{m['id']}): {m['text']}  Answer: conclave answer {m['id']} \"...\"", who, log=False)
+    m = messages.add(cfg, "ask", who, "pope", " ".join(a.text), a.recommend or "")
+    rec = f"  Recommended: {m['recommend']}." if m.get("recommend") else ""
+    how = notify.ping(cfg, f"{who} asks (#{m['id']}): {m['text']}{rec}  Answer: conclave answer {m['id']} \"...\"", who,
+                      log=False)
+    seat.write_state(cfg)
     print(f"question #{m['id']} is in the Pope's queue ({how}). The answer comes in your session prompt.")
     if a.wait:
         w = waits.register(cfg, who, answer=m["id"])
@@ -1124,6 +1207,8 @@ def cmd_asks(cfg: Config, a: argparse.Namespace) -> int:
         say("{d}no open questions{x}")
     for m in items:
         say(f"{{b}}#{m['id']}{{x}} {m['from']} ({m['at']}): {m['text']}")
+        if m.get("recommend"):
+            say(f"    recommendation: {m['recommend']}")
         if m["answer"] is not None:
             say(f"    {{d}}{m['answered_by']} ({m['answered_at']}): {m['answer']}{{x}}")
     return 0
@@ -1131,6 +1216,7 @@ def cmd_asks(cfg: Config, a: argparse.Namespace) -> int:
 
 def cmd_answer(cfg: Config, a: argparse.Namespace) -> int:
     m = messages.answer(cfg, a.id, " ".join(a.text), whoami(cfg, a.sender, "pope"))
+    seat.write_state(cfg)
     say(f"#{m['id']} answered: {m['from']} gets it at its next session start (a waiting lane is woken now).")
     return 0
 
@@ -1451,6 +1537,14 @@ def cmd_decisions(cfg: Config, a: argparse.Namespace) -> int:
     rows += [{"at": m["answered_at"], "who": m["answered_by"], "kind": "answer",
               "text": f"to {m['from']} asking \"{m['text']}\": {m['answer']}"}
              for m in messages.all_(cfg) if m["kind"] == "ask" and m["answer"] is not None]
+    for ap in seat.approvals(cfg):
+        rows.append({"at": ap["at"], "who": ap["by"], "kind": "approval",
+                     "text": f"{ap['name']}: {ap['what']}" + (f" (scope {ap['scope']})" if ap["scope"] else "")
+                     + (f", recorded by {ap['recorded_by']}" if ap["recorded_by"] != ap["by"] else "")})
+        rows += [{"at": h["at"], "who": h["by"], "kind": "approval",
+                  "text": f"{ap['name']} changed: {h['change']}" + (f", recorded by {h['recorded_by']}"
+                                                                    if h["recorded_by"] != h["by"] else "")}
+                 for h in ap["history"]]
     for g in gates.overview(cfg):
         if g["last"] and g["last"]["judged_by"] not in (None, "conclave"):
             r = g["last"]
@@ -1465,13 +1559,148 @@ def cmd_decisions(cfg: Config, a: argparse.Namespace) -> int:
     rows = rows[-a.n:] if a.n else rows
     for r in rows:
         r["role"] = role_of(cfg, r["who"], names)
+        if r["role"] == "?" and r["kind"] == "approval":
+            r["role"] = "human"
     if a.json:
         print(json.dumps(rows, indent=1))
         return 0
+    tz = a.tz if a.tz is not None else cfg.pope.tz
     for r in rows:
-        print(f"{r['at'] or '(no time)':20} {r['who'] + ' (' + r['role'] + ')':22} {r['kind']:9} {r['text']}")
+        print(f"{local_time(r['at'] or '', tz) or '(no time)':20} {r['who'] + ' (' + r['role'] + ')':22} {r['kind']:9} {r['text']}")
     if not rows:
         say("{d}no decisions recorded{x}")
+    return 0
+
+
+# ---------------------------------------------------------------- the operator's seat: state, approvals, handoff
+
+def _not_a_lane(cfg: Config, what: str) -> None:
+    me = os.environ.get("CONCLAVE_NAME") if os.environ.get("CONCLAVE_SESSION") else None
+    if me in [c.name for c in cfg.cardinals]:
+        raise ConfigError(f"{what} is for the Pope, the operator or the Dean, not a Cardinal's session")
+
+
+def _prompt_arg(a: argparse.Namespace) -> str:
+    if a.prompt_file:
+        return (sys.stdin.read() if a.prompt_file == "-" else Path(a.prompt_file).expanduser().read_text())
+    return a.prompt or ""
+
+
+def cmd_operator(cfg: Config, a: argparse.Namespace) -> int:
+    act, w = a.action or "show", a.args
+    if act != "show":
+        _not_a_lane(cfg, f"`conclave operator {act}`")
+    who = whoami(cfg, a.sender, "operator")
+    if act == "note":
+        if len(w) < 2:
+            raise ConfigError("usage: conclave operator note <limits|decided|entries|notes> \"<text>\"")
+        n = seat.note(cfg, w[0], " ".join(w[1:]), who)
+        say(f"n{n['id']} under {n['section']}: {n['text']}")
+        if n["section"] == "Decided by the human":
+            board_post(cfg, "Operator", who, f"recorded a decision of the human: {n['text']}")
+    elif act == "close":
+        n = seat.close(cfg, _int(w[0].lstrip("n") if w else None, "the note's id (n3 or 3)"), who, a.outcome or "")
+        say(f"n{n['id']} closed" + (f": {n['outcome']}" if n["outcome"] else ""))
+    elif act in ("schedule", "remind", "watcher"):
+        if not w:
+            raise ConfigError(f"usage: conclave operator {act} <name> ...")
+        at = waits.parse_time(a.at) if act == "remind" and a.at else None
+        if act == "remind" and not at:
+            raise ConfigError("conclave operator remind <name> --at <when: 2h, 09:30 (UTC), an ISO time> --prompt \"...\"")
+        if act == "watcher" and not a.cmd:
+            raise ConfigError("conclave operator watcher <name> --cmd \"conclave board --follow --from dean\"")
+        if act == "schedule" and not a.cron:
+            raise ConfigError("conclave operator schedule <name> --cron \"17 * * * *\" --prompt-file <file>")
+        sc = seat.schedule(cfg, w[0], who, cron=a.cron if act == "schedule" else None, at=at,
+                           cmd=a.cmd if act == "watcher" else None, prompt=_prompt_arg(a),
+                           prompt_file=a.prompt_file if a.prompt_file not in (None, "-") else None, note=a.note or "")
+        when = {"cron": f"cron \"{sc['cron']}\"", "once": f"once at {sc['at']}", "watch": f"runs: {sc['cmd']}"}[sc["kind"]]
+        say(f"{'replaced' if sc.get('replaced') else 'stored'} {sc['name']} ({when}). It is kept in the project: "
+            "`conclave handoff --emit-setup` prints it for the next session"
+            + ("; Conclave announces it on the board and to the Pope when it is due." if sc["kind"] == "once" else "."))
+    elif act == "drop":
+        if not w:
+            raise ConfigError("usage: conclave operator drop <name>")
+        say(f"dropped {seat.drop(cfg, w[0])['name']}")
+    else:
+        print(seat.write_state(cfg))
+    return 0
+
+
+def cmd_approve(cfg: Config, a: argparse.Namespace) -> int:
+    if not a.name:
+        items = seat.approvals(cfg, live_only=not a.all)
+        if a.json:
+            print(json.dumps(items, indent=1))
+            return 0
+        for ap in items:
+            say(f"  {seat.approval_text(ap)}")
+        if not items:
+            say("{d}no approvals in force. Record one the human gave: conclave approve <name> \"<what>\" --by <who> "
+                "[--scope <branch/path>] [--budget 6h|$200] [--until <when>]{x}")
+        return 0
+    who = whoami(cfg, a.sender, "operator")
+    if a.use:
+        ap = seat.use(cfg, a.name, a.use, who, a.note or "")
+        say(f"{a.name}: {seat.amount_text(ap['used'], ap['unit'])} used of {seat.amount_text(ap['budget'], ap['unit'])}, "
+            f"{seat.amount_text(ap['left'], ap['unit'])} left" + ("  {r}OVER BUDGET: ask the Pope before using more{x}"
+                                                                    if ap["left"] < 0 else ""))
+        return 0
+    _not_a_lane(cfg, "recording or changing an approval")
+    if a.revoke:
+        ap = seat.revoke(cfg, a.name, who, a.note or "")
+        say(f"{a.name}: revoked")
+        board_post(cfg, "Operator", who, f"approval {a.name} revoked" + (f": {a.note}" if a.note else ""))
+        return 0
+    ap, changed = seat.approve(cfg, a.name, who, what=" ".join(a.what) or None, by=a.by, scope=a.scope,
+                               budget=a.budget, until=waits.parse_time(a.until) if a.until else None, gate=a.gate)
+    say(f"{{g}}approval {a.name}{{x}} {'recorded' if changed == ['new'] else 'changed: ' + '; '.join(changed)}")
+    say(f"  {seat.approval_text(ap)}")
+    if changed == ["new"]:
+        board_post(cfg, "Operator", who, f"approval {a.name} from {ap['by']}: {ap['what']}"
+                   + (f" [scope {ap['scope']}]" if ap["scope"] else "")
+                   + (f" [budget {seat.amount_text(ap['budget'], ap['unit'])}]" if ap["budget"] is not None else "")
+                   + (f" [until {ap['until']}]" if ap["until"] else ""))
+    else:
+        board_post(cfg, "Operator", who, f"approval {a.name} changed ({ap['by']}): {'; '.join(changed)}")
+    return 0
+
+
+def cmd_handoff(cfg: Config, a: argparse.Namespace) -> int:
+    _not_a_lane(cfg, "`conclave handoff`")
+    who = whoami(cfg, a.sender, "operator")
+    if a.emit_setup:
+        print(seat.setup_text(cfg))
+        return 0
+    if a.resume:
+        seat.record_handoff(cfg, "resumed", who, a.model)
+        board_post(cfg, "Handoffs", who, f"operator resumed{' on ' + a.model if a.model else ''}")  # wakes no lane
+        say(f"{{g}}Recorded: operator resumed{' on ' + a.model if a.model else ''}.{{x}} Now recreate these, then run "
+            "`conclave status --health`.\n")
+        print(seat.setup_text(cfg))
+        return 0
+    judgement = (sys.stdin.read() if a.judgement == "-" else a.judgement or "").strip()
+    if a.judgement_file:
+        judgement = Path(a.judgement_file).expanduser().read_text().strip()
+    if judgement or a.to:
+        seat.record_handoff(cfg, "handing over", who, a.to, judgement)
+    seat.write_state(cfg)
+    text = seat.handoff_text(cfg, status_data(cfg), a.to)
+    out = cfg.workdir / "HANDOFF.md"
+    out.write_text(text)
+    targets = [out]
+    if a.out:
+        dest = Path(a.out).expanduser()
+        dest = dest / "HANDOFF.md" if dest.is_dir() else dest
+        dest.write_text(text)
+        targets.append(dest)
+    if a.to:
+        board_post(cfg, "Handoffs", who, f"operator handing over to {a.to}; the handoff is {out.relative_to(cfg.root)}")
+    if a.print:
+        print(text)
+    else:
+        say(f"Wrote {', '.join(str(t) for t in targets)}" + ("" if judgement or seat.data(cfg).get("judgement") else
+            ". Add your judgement (what you would do next, and why): conclave handoff --judgement \"...\""))
     return 0
 
 
@@ -1590,6 +1819,9 @@ def parser() -> argparse.ArgumentParser:
     for name, hlp in (("start", "start (or resume) Cardinal loops; wakes a sleeping one"), ("resume", "same as start")):
         x = s.add_parser(name, help=hlp)
         x.add_argument("names", nargs="*")
+    x = s.add_parser("restart", help="replace a lane's loop (one that is alive but stuck); --now also kills its session")
+    x.add_argument("names", nargs="+")
+    x.add_argument("--now", action="store_true", help="also kill a session that is running")
     x = s.add_parser("pause", help="stop Cardinals after their current session")
     x.add_argument("names", nargs="*")
     x.add_argument("--now", action="store_true", help="kill the running session too")
@@ -1635,6 +1867,10 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("-n", type=int, default=0, help="only the newest N")
     x.add_argument("--width", type=int, default=0, help="cut each post to this many characters")
     x.add_argument("--json", action="store_true")
+    x.add_argument("--follow", "-f", action="store_true", help="keep running and print each new post as it comes "
+                                                               "(filters apply; a watcher to leave running)")
+    x.add_argument("--every", type=float, default=5, help=argparse.SUPPRESS)
+    x.add_argument("--tz", metavar="ZONE", help="show times in this timezone, e.g. America/New_York (default: [pope] tz)")
     as_(x)
     x = s.add_parser("wait", help="(Cardinals) sleep until something holds, instead of waking to poll for it")
     x.add_argument("--file", action="append", metavar="PATH", help="this file exists (repeatable)")
@@ -1655,6 +1891,7 @@ def parser() -> argparse.ArgumentParser:
     x = s.add_parser("ask", help="put a question in the Pope's queue (and notify them)")
     x.add_argument("text", nargs="+")
     x.add_argument("--wait", action="store_true", help="(Cardinals) sleep until it is answered")
+    x.add_argument("--recommend", metavar="TEXT", help="what you would do: the human can answer \"yes\"")
     as_(x)
     x = s.add_parser("asks", help="questions waiting on the Pope")
     x.add_argument("--all", action="store_true", help="answered ones too")
@@ -1757,6 +1994,51 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--by", metavar="NAME")
     x.add_argument("-n", type=int, default=0)
     x.add_argument("--json", action="store_true")
+    x.add_argument("--tz", metavar="ZONE", help="show times in this timezone (default: [pope] tz)")
+    x = s.add_parser("operator", help="the operator's state file, schedules and watchers (kept in the project)",
+                     description="conclave operator  (print .conclave/OPERATOR.md) | note <limits|decided|entries|notes> "
+                                 "\"...\" | close <n> [--outcome ...] | schedule <name> --cron \"17 * * * *\" --prompt-file F "
+                                 "| remind <name> --at <when> --prompt \"...\" | watcher <name> --cmd \"...\" | drop <name>. "
+                                 "Questions for the human are `conclave ask --recommend`; approvals are `conclave approve`.")
+    x.add_argument("action", nargs="?", choices=["show", "note", "close", "schedule", "remind", "watcher", "drop"])
+    x.add_argument("args", nargs="*")
+    x.add_argument("--cron", metavar="EXPR", help="schedule: five cron fields, UTC")
+    x.add_argument("--at", metavar="WHEN", help="remind: 2h, 09:30 (UTC) or an ISO time")
+    x.add_argument("--cmd", metavar="COMMAND", help="watcher: the command the operator session keeps running")
+    x.add_argument("--prompt", metavar="TEXT")
+    x.add_argument("--prompt-file", metavar="PATH", help="the prompt's full text is stored (- for stdin)")
+    x.add_argument("--note")
+    x.add_argument("--outcome", metavar="TEXT", help="close: what became of it")
+    as_(x)
+    x = s.add_parser("approve", help="record what the human approved, with scope, budget and expiry; lanes draw on it",
+                     description="conclave approve  (list) | approve <name> \"<what>\" --by <human> [--scope S] "
+                                 "[--budget 6h|$200|3 runs] [--until WHEN] [--gate G] | approve <name> --budget 8h "
+                                 "(a change, kept on record) | approve <name> --use 1.5h [--note] | approve <name> --revoke")
+    x.add_argument("name", nargs="?")
+    x.add_argument("what", nargs="*")
+    x.add_argument("--by", metavar="WHO", help="the human who approved it")
+    x.add_argument("--scope", help="what it covers: a branch, a path, a lane, a provider")
+    x.add_argument("--budget", metavar="AMOUNT", help="6h, 30m, $200, 3 runs, 6 H200-h")
+    x.add_argument("--until", metavar="WHEN", help="when it expires: 12h, 22:00 (UTC), an ISO time")
+    x.add_argument("--gate", help="the gate it goes with")
+    x.add_argument("--use", metavar="AMOUNT", help="record what was used (in the budget's unit)")
+    x.add_argument("--revoke", action="store_true")
+    x.add_argument("--note")
+    x.add_argument("--all", action="store_true", help="list: also expired, spent and revoked ones")
+    x.add_argument("--json", action="store_true")
+    as_(x)
+    x = s.add_parser("handoff", help="write HANDOFF.md for the next operator session, from live state",
+                     description="Outgoing: conclave handoff --to <model> --judgement \"...\". Incoming: conclave handoff "
+                                 "--resume --model <model>. Schedules to recreate: conclave handoff --emit-setup.")
+    x.add_argument("--to", metavar="MODEL", help="who takes over; also posts that you are handing over")
+    x.add_argument("--judgement", metavar="TEXT", help="what you would do next and why (- for stdin); kept until replaced")
+    x.add_argument("--judgement-file", metavar="PATH")
+    x.add_argument("--out", help="also write it here (a file or a folder)")
+    x.add_argument("--print", action="store_true", help="print it instead of saying where it is")
+    x.add_argument("--emit-setup", action="store_true", help="print only the schedules and watchers to recreate")
+    x.add_argument("--resume", action="store_true", help="(the new session) record that you took over; print the setup")
+    x.add_argument("--model", help="with --resume: the model you run on")
+    as_(x)
     x = s.add_parser("lock", help="run a command holding a shared lock, e.g. conclave lock gpu -- python bench.py")
     x.add_argument("name")
     x.add_argument("--timeout", type=float, metavar="MIN", help="stop the job after this long (default: limits.max_command_min)")
@@ -1786,7 +2068,8 @@ HANDLERS = {
     "assign": cmd_assign, "watch": cmd_watch, "wait": cmd_wait, "sleep": cmd_wait, "tell": cmd_tell,
     "ask": cmd_ask, "asks": cmd_asks, "answer": cmd_answer, "ack": cmd_ack, "gate": cmd_gate, "result": cmd_result,
     "slot": cmd_slot, "peer": cmd_peer, "owe": cmd_owe, "spend": cmd_spend, "run": cmd_run, "jobs": cmd_job,
-    "job": cmd_job, "decisions": cmd_decisions,
+    "job": cmd_job, "decisions": cmd_decisions, "restart": cmd_restart, "operator": cmd_operator,
+    "approve": cmd_approve, "handoff": cmd_handoff,
 }
 
 

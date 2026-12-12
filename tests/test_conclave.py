@@ -176,6 +176,10 @@ class LoopTests(unittest.TestCase):
         self.assertEqual((st["sessions"], st["last_exit"]), (2, 0))
         cfg = config.load(root)
         self.assertEqual(len(board_section(cfg, "Results")), 2)
+        loop_log = (root / ".conclave/logs/loop-solo.log").read_text()
+        self.assertIn("next session at", loop_log)  # every sleep says when it ends, a productive exit included
+        self.assertIn("(pause between sessions)", loop_log)
+        self.assertNotIn("step", st)
 
 
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
@@ -960,6 +964,136 @@ class TeamTests(unittest.TestCase):
         self.assertIn("pope (the Pope)", out)
         self.assertIn("operator (operator)", out)
         self.assertIn("steering", out)
+
+
+class OperatorSeatTests(unittest.TestCase):
+    """Round 3 of the field feedback: handing the operator seat to a new session."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.root = make_repo(self.tmp, BASE + '\n[pope]\nnotify = "none"\n[limits]\nmax_command_min = 60\n')
+        self.cfg = config.load(self.root)
+        scaffold(self.cfg)
+
+    def test_the_board_drops_a_hand_typed_time_and_shows_times_in_the_humans_zone(self):
+        r = cli(self.root, "board", "operator", "Pope 17:35Z: hold sft until seed-0 is done", "--as", "operator")
+        self.assertIn("dropped the hand-typed time", r.stdout)
+        last = board_section(self.cfg, "Operator")[-1]
+        self.assertRegex(last, r"Z operator: hold sft until seed-0 is done$")
+        cli(self.root, "board", "results", "seed 0 at 12:30Z is done", lane="alpha")  # a time inside the text stays
+        self.assertIn("alpha: seed 0 at 12:30Z is done", board_section(self.cfg, "Results")[-1])
+        out = cli(self.root, "board", "results", "--tz", "America/New_York", "-n", "1").stdout
+        self.assertRegex(out, r"^\d{4}-\d\d-\d\d \d\d:\d\d E[SD]T \[Results\]")
+
+    def test_the_operator_file_approvals_and_a_generated_handoff(self):
+        from conclave import seat
+        self.assertEqual(cli(self.root, "operator", "note", "limits", "never start a GPU box from the free credit").returncode, 0)
+        cli(self.root, "operator", "note", "decided", "the finance entry moves to ft-gpt-oss")
+        cli(self.root, "ask", "Raise Daytona to 6 H200-h?", "--recommend", "yes, cap it at 6", "--as", "operator")
+        r = cli(self.root, "approve", "h200", "H200 runs for the assembly track", "--by", "shivam",
+                "--scope", "conclave/beta", "--budget", "5 H200-h", "--until", "24h")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        cli(self.root, "approve", "h200", "--budget", "6 H200-h")  # raised mid-run: kept on record
+        self.assertEqual(cli(self.root, "approve", "h200", "--use", "1.5 H200-h", lane="beta").returncode, 0)
+        self.assertEqual(cli(self.root, "approve", "h200", "--budget", "60 H200-h", lane="beta").returncode, 2)
+        self.assertEqual(cli(self.root, "approve", "h200", "--use", "2h", lane="beta").returncode, 2)  # wrong unit
+        (a,) = seat.approvals(self.cfg)
+        self.assertEqual((a["budget"], a["used"], a["left"], a["state"]), (6, 1.5, 4.5, "live"))
+        self.assertEqual(len(a["history"]), 1)
+        self.assertIn("h200", cli(self.root, "status").stdout)
+        self.assertIn("Approvals in force: h200", __import__("conclave.loop", fromlist=["x"])._team_text(self.cfg, "beta"))
+        self.assertIn("approval", cli(self.root, "decisions").stdout)
+
+        state = cli(self.root, "operator").stdout
+        for want in ("## Hard limits", "never start a GPU box", "cuts any command after 60 min", "## Standing approvals",
+                     "4.5 H200-h left of 6 H200-h", "## Waiting on the human", "Recommendation: yes, cap it at 6",
+                     "## Decided by the human", "ft-gpt-oss", "## Entries of record"):
+            self.assertIn(want, state)
+        self.assertTrue((self.root / ".conclave/OPERATOR.md").exists())
+
+        cli(self.root, "operator", "schedule", "hourly", "--cron", "17 * * * *", "--prompt", "write the hourly report")
+        cli(self.root, "operator", "watcher", "board", "--cmd", "conclave board --follow --from dean")
+        self.assertEqual(cli(self.root, "operator", "schedule", "bad", "--cron", "every hour", "--prompt", "x").returncode, 2)
+        from conclave import waits
+        before = waits.decisions_count(self.cfg)
+        r = cli(self.root, "handoff", "--to", "fable", "--judgement", "Hold sft; push bake.")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        text = (self.root / ".conclave/HANDOFF.md").read_text()
+        for want in ("Hold sft; push bake.", "### Standing approvals", "## Lanes", "## Branch tips", "`main`",
+                     "### hourly: recurring", "write the hourly report", "conclave board --follow --from dean"):
+            self.assertIn(want, text)
+        self.assertIn("operator handing over to fable", board_section(self.cfg, "Handoffs")[-1])
+        r = cli(self.root, "handoff", "--resume", "--model", "opus")
+        self.assertIn("write the hourly report", r.stdout)
+        self.assertIn("operator resumed on opus", board_section(self.cfg, "Handoffs")[-1])
+        self.assertEqual(waits.decisions_count(self.cfg), before)  # a handover is not steering: no lane is woken
+        self.assertEqual(cli(self.root, "handoff", lane="alpha").returncode, 2)  # a lane cannot take the seat
+
+    def test_a_reminder_outlives_the_session_that_set_it_and_fires_once(self):
+        from conclave import seat
+        cli(self.root, "operator", "remind", "dec10", "--at", "2026-12-10T12:00Z", "--prompt", "launch the fallback")
+        self.assertIn("overdue: run it now", seat.setup_text(self.cfg))
+        self.assertEqual(len(seat.fire_reminders(self.cfg)), 1)
+        self.assertEqual(seat.fire_reminders(self.cfg), [])
+        self.assertIn("reminder dec10", board_section(self.cfg, "Requests")[-1])
+        self.assertIn("already fired", seat.setup_text(self.cfg))
+
+    def test_board_follow_prints_new_posts_as_they_come(self):
+        env = {k: v for k, v in os.environ.items() if k not in CLEAR}
+        env.update(GIT_ENV, CONCLAVE_LOCAL="1", NO_COLOR="1", PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+        p = subprocess.Popen([sys.executable, "-m", "conclave", "board", "--follow", "--from", "dean", "--every", "0.2"],
+                             cwd=self.root, env=env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.stdout.close)
+        try:
+            import time
+            time.sleep(1.5)
+            cli(self.root, "board", "results", "from alpha, filtered out", lane="alpha")
+            cli(self.root, "board", "results", "merged beta")
+            self.assertIn("dean: merged beta", p.stdout.readline())
+        finally:
+            p.kill()
+            p.wait()
+
+    def test_a_loop_stuck_between_sessions_is_stalled_and_restart_replaces_it(self):
+        import threading
+        import time
+        from conclave import loop
+        (self.tmp / "r").mkdir()
+        root = make_repo(self.tmp / "r", """
+            [conclave]
+            name = "stuck"
+            goal = "g"
+            [pope]
+            notify = "none"
+            [[cardinals]]
+            name = "solo"
+            runner = "custom"
+            command = ["true", "{prompt}"]
+            [loop]
+            max_sessions = 4
+            push = false
+        """)
+        cfg = config.load(root)
+        scaffold(cfg)
+        fake = subprocess.Popen(["sleep", "300"], start_new_session=True)  # a loop that hangs in a push
+        threading.Thread(target=fake.wait, daemon=True).start()  # reap it, as init would for a real loop
+        self.addCleanup(lambda: fake.poll() is None and fake.kill())
+        loop.pid_path(cfg, "solo").write_text(str(fake.pid))
+        loop._save(cfg, "solo", {"sessions": 3, "running": False, "last_exit": 0, "last_duration_s": 70, "step": "pushing",
+                                 "step_ts": time.time() - 2400})
+        lane = json.loads(cli(root, "status", "--json").stdout)["cardinals"][0]
+        self.assertEqual(lane["state"], "stalled")
+        self.assertIn("stuck pushing for 40m", lane["detail"])
+        self.assertIn("cannot be woken", cli(root, "start", "solo").stdout)
+        r = cli(root, "restart", "solo")
+        self.assertIn(f"stopped loop {fake.pid}", r.stdout)
+        self.assertIsNotNone(fake.wait(timeout=10))
+        self.assertIn("solo: started", r.stdout)
+        for _ in range(50):
+            if loop.read_state(cfg, "solo").get("sessions", 0) >= 4:
+                break
+            time.sleep(0.2)
+        self.assertEqual(loop.read_state(cfg, "solo")["sessions"], 4)
 
 
 if __name__ == "__main__":

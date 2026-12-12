@@ -10,6 +10,9 @@
   gates.json, slots.json, peers.json, jobs.json, ledger.json
                        pinned rules and their results; who holds which slot; outside teammates, their outbox and
                        owed results; jobs on outside compute; money spent with providers
+  operator.json, approvals.json, OPERATOR.md, HANDOFF.md
+                       the operator's notes, schedules and handovers; approvals with scope, budget and expiry; the
+                       operator's state file and the last handoff, both generated (see seat.py)
   lanes/<name>.md      one brief per Cardinal (lanes/archive/ keeps replaced ones)
   worktrees/<name>/    each Cardinal's checkout, on branch conclave/<name>
   devils/              one file per Devils round
@@ -43,6 +46,19 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
 
+def local_time(at: str, tz: str) -> str:
+    """A board stamp ('2026-12-11T17:35Z', seconds optional) in the human's timezone, e.g. '2026-12-11 12:35 EST'.
+    With no tz, or one this machine does not know, the stamp is returned as it is."""
+    if not tz or not at:
+        return at
+    try:
+        from zoneinfo import ZoneInfo
+        t = datetime.fromisoformat(at.replace("Z", "+00:00")).astimezone(ZoneInfo(tz))
+    except (ValueError, KeyError, ImportError, OSError):
+        return at
+    return t.strftime("%Y-%m-%d %H:%M %Z")
+
+
 def template(name: str) -> str:
     return resources.files("conclave.templates").joinpath(name).read_text()
 
@@ -54,8 +70,16 @@ def render(tpl: str, **kw: str) -> str:
     return text
 
 
-def git(cwd: Path, *args: str, check: bool = True) -> str:
-    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+def git(cwd: Path, *args: str, check: bool = True, timeout: float | None = None) -> str:
+    """Runs git. With a timeout (the loop's network calls), it never prompts and gives up instead of hanging."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"} if timeout else None
+    try:
+        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env,
+                           stdin=subprocess.DEVNULL if timeout else None)
+    except subprocess.TimeoutExpired:
+        if check:
+            raise RuntimeError(f"git {' '.join(args)}: timed out after {timeout:g}s") from None
+        return ""
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
     return r.stdout.strip()
@@ -207,9 +231,25 @@ def board_lock(cfg: Config):
         yield
 
 
+# A time typed by hand at the start of a post ("Pope 17:35Z: ...", "2026-12-04T10:03Z -", "(09:41 UTC)"): the
+# board stamps every post itself, and a hand-typed clock is often wrong, so it is dropped.
+LEAD_TIME_RE = re.compile(
+    r"^\(?\s*(?:[A-Za-z][\w'-]{0,30}\s+)?(?:s\d+\s+)?"
+    r"(?:\d{4}-\d\d-\d\d[T ])?\d\d?:\d\d(?::\d\d)?(?:\s*Z|\s*UTC|(?<=\d)(?=\s*[:\-–—)]))"
+    r"\s*\)?\s*[:,\-–—]*\s*", re.I)
+
+
+def strip_lead_time(text: str) -> tuple[str, str]:
+    """(text without a leading hand-typed time, what was dropped). Times later in the text are left alone."""
+    m = LEAD_TIME_RE.match(text)
+    if not m or not text[m.end():].strip():
+        return text, ""
+    return text[m.end():], text[:m.end()].strip()
+
+
 def board_post(cfg: Config, section: str, sender: str, text: str) -> str:
     """Stamps and appends one post. The CLI is the only source of time and author. Returns the line."""
-    text = " ".join(text.split())
+    text, _ = strip_lead_time(" ".join(text.split()))
     cap = cfg.board.max_line
     if cap and len(text) > cap:
         notes = cfg.workdir / "board-notes"

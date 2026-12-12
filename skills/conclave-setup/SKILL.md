@@ -180,6 +180,8 @@ This needs the `gh` CLI logged in on the machine that runs `conclave peer sync` 
 `conclave peer send <id>`. `[pope] else_run = true` lets an overdue `conclave owe` start a command by itself:
 set it only when the Pope asks for that.
 
+`[pope] tz = "America/New_York"` shows board and decision times in the Pope's timezone (they stay UTC on disk).
+
 ## 5. Budgets
 
 After every Cardinal session the loop records what it cost (`.conclave/spend.jsonl`); `conclave status` shows

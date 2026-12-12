@@ -103,7 +103,18 @@ every branch is pushed, then give a short summary and the report path.
 - Compute outside the box: add `[executors.<name>]` to `conclave.toml` (see `conclave-setup`), lanes use
   `conclave run --on <name> <script>`. Money spent there: `conclave spend <provider> <amount>`.
 - Steering for the Pope from another session? You are the **operator**: post with `--as operator`
-  (`conclave board operator "..."`), and read `conclave decisions` for who decided what.
+  (`conclave board operator "..."`), and read `conclave decisions` for who decided what. Keep your own state
+  in the project, never only in your chat: `conclave operator note <limits|decided|entries|notes> "..."`,
+  questions for the human as `conclave ask "..." --recommend "..." --as operator`, approvals the human gives as
+  `conclave approve <name> "<what>" --by <human> [--scope] [--budget 6h] [--until]`, and your recurring jobs as
+  `conclave operator schedule|remind|watcher <name> ...` (full prompt stored). `conclave operator` prints the
+  file. Watch the board with `conclave board --follow --from dean` instead of a hand-written grep loop. Never
+  type a time into a post; `--tz <zone>` shows the board in the human's time.
+- **Handing over the operator seat** (context running out, a model change): `conclave handoff --to <model>
+  --judgement "what I would do next, and why"` writes `.conclave/HANDOFF.md` from live state. The new session
+  runs `conclave handoff --resume --model <model>` and recreates the schedules and watchers it prints.
+- `status` says `stalled ... stuck pushing for 40m` when a loop hangs between sessions: `conclave restart <name>`
+  (a running session is left alone unless `--now`).
 
 ## Ask the Pope first, always
 
@@ -124,6 +135,8 @@ conclave.toml              roles → runners/models/providers, compute, loop set
 .conclave/env              optional: the team's keys (KEY=value, chmod 600), read by every command and loop
 .conclave/WATCH.md         the latest `conclave watch` report
 .conclave/{gates,slots,peers,jobs,ledger}.json   rules and results, slot owners, peers and owed results, jobs, provider spend
+.conclave/{operator,approvals}.json   the operator's notes, schedules, handovers; approvals with scope, budget, expiry
+.conclave/OPERATOR.md      the operator's state file (generated); HANDOFF.md, the last handoff (generated)
 .conclave/devils/          one file per Devils round
 .conclave/logs/            loop and session logs
 ```

@@ -117,6 +117,7 @@ class Pope:
         "new logins or credentials", "spending past the budget",
     ])
     else_run: bool = False  # may `conclave owe --else-run` start a command unattended when a result is overdue
+    tz: str = ""  # show board and decision times in this timezone (e.g. "America/New_York"); stored times stay UTC
 
 
 @dataclass

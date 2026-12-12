@@ -19,7 +19,7 @@ import threading
 import time
 from pathlib import Path
 
-from conclave import gates, messages, notify, peers, runners, spend, waits
+from conclave import gates, messages, notify, peers, runners, seat, spend, waits
 from conclave.config import IDENTITY_VARS, Config, ConfigError, Member, load
 from conclave.providers import provider_env
 from conclave.workspace import ensure_worktree, git, has_remote, lane_file, scaffold, utcnow
@@ -59,6 +59,8 @@ KEEP_VARS = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TE
              "GIT_COMMITTER_EMAIL", "GIT_SSH_COMMAND", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy",
              "https_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "CONCLAVE_LOCK_DIR")
 KEEP_PREFIXES = ("LC_", "XDG_")
+GIT_NET_TIMEOUT_S = 300  # a pull or push that hangs (a credential prompt, a dead network) must not stall the loop
+STEP_KEYS = ("step", "step_ts")  # what the loop is doing between sessions, so `status` can say where it is stuck
 
 
 def stop_flags(cfg: Config, name: str) -> list[Path]:
@@ -201,7 +203,7 @@ def _team_text(cfg: Config, name: str) -> str:
     mine = [o for o in peers.owes(cfg) if o["who"] == name]
     if mine:
         out.append("You owe: " + "; ".join(f"\"{o['what']}\" by {o['by']} (#{o['id']})" for o in mine) + ".")
-    return "".join(f"{ln}\n" for ln in out)
+    return "".join(f"{ln}\n" for ln in out) + seat.prompt_line(cfg)
 
 
 def _fresh(cfg: Config) -> Config:
@@ -254,7 +256,11 @@ def diagnose(code: int, fast: bool, log: Path) -> str:
 
 def _push(cfg: Config, name: str, wt: Path, st: dict) -> None:
     for args in (["pull", "-q", "--rebase"], ["push", "-q", "-u", "origin", "HEAD"]):
-        r = subprocess.run(["git", *args], cwd=wt, capture_output=True, text=True)
+        try:
+            r = subprocess.run(["git", *args], cwd=wt, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                               timeout=GIT_NET_TIMEOUT_S, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        except subprocess.TimeoutExpired:
+            r = subprocess.CompletedProcess(args, 124, "", f"timed out after {GIT_NET_TIMEOUT_S}s")
         if r.returncode != 0:
             err = " ".join((r.stderr or r.stdout).split())[:300]
             _log(cfg, name, f"{'PUSH' if args[0] == 'push' else 'GIT PULL'} FAILED: {err}")
@@ -264,6 +270,16 @@ def _push(cfg: Config, name: str, wt: Path, st: dict) -> None:
                 return
     st["last_push_ok"] = utcnow()
     st.pop("last_push_error", None)
+
+
+def _step(cfg: Config, name: str, st: dict, what: str | None) -> None:
+    """Records what the loop is doing between sessions (None: done). A step that never ends shows in `status`."""
+    if what:
+        st.update(step=what, step_ts=time.time())
+    else:
+        for k in STEP_KEYS:
+            st.pop(k, None)
+    _save(cfg, name, st)
 
 
 def loop(cfg: Config, name: str, once: bool = False) -> int:
@@ -287,17 +303,18 @@ def loop(cfg: Config, name: str, once: bool = False) -> int:
                 break
             i += 1
             if push:
-                git(wt, "pull", "-q", "--rebase", check=False)
+                _step(cfg, name, st, "pulling before the session")
+                git(wt, "pull", "-q", "--rebase", check=False, timeout=GIT_NET_TIMEOUT_S)
             head_before = git(wt, "rev-parse", "HEAD", check=False)
             waits.clear(cfg, name)
             _log(cfg, name, f"session {i} starting")
-            for k in ("next_wake", "next_wake_ts", "waiting_for", "sleep_reason"):
+            for k in ("next_wake", "next_wake_ts", "waiting_for", "sleep_reason", *STEP_KEYS):
                 st.pop(k, None)
             st.update(sessions=i, running=True, started=utcnow(), started_ts=time.time())
             _save(cfg, name, st)
             code, dur, log = run_session(cfg, m, wt, i)
-            if push:
-                _push(cfg, name, wt, st)
+            st["running"] = False
+            _step(cfg, name, st, "recording the session")
             progressed = git(wt, "rev-parse", "HEAD", check=False) != head_before
             wait = waits.read(cfg, name)
             # A session that ends fast AND fails or commits nothing is usually auth, a usage limit or an
@@ -318,9 +335,12 @@ def loop(cfg: Config, name: str, once: bool = False) -> int:
             if code != 127:  # a runner that never started spent nothing; any other session is counted, known or not
                 row = spend.record(cfg, m, i, log)
                 st["last_spend"] = {"usd": row["usd"], "tokens": row["tokens"]}
-            st.update(running=False, last_exit=code, last_result=result, last_duration_s=round(dur),
-                      last_end=utcnow(), last_end_ts=time.time(), last_log=str(log))
-            _save(cfg, name, st)
+            st.update(last_exit=code, last_result=result, last_duration_s=round(dur), last_end=utcnow(),
+                      last_end_ts=time.time(), last_log=str(log))
+            if push:
+                _step(cfg, name, st, "pushing")
+                _push(cfg, name, wt, st)
+            _step(cfg, name, st, "checking budgets")
             over = spend.enforce(_fresh(cfg), name)
             if over:  # the stop flag is set: this lane starts no new session until the budget is raised
                 _log(cfg, name, f"paused: {over}")
@@ -329,10 +349,12 @@ def loop(cfg: Config, name: str, once: bool = False) -> int:
                 _log(cfg, name, "session limit reached" if not once else "single session done")
                 break
             decisions = waits.decisions_count(cfg)
-            try:
-                peers.fire_due(cfg)  # a result someone owed and did not deliver: announce it, start the fallback
-            except Exception as e:
-                _log(cfg, name, f"owed-results check failed: {e}")
+            _step(cfg, name, st, "checking owed results and reminders")
+            for check, what in ((peers.fire_due, "owed-results"), (seat.fire_reminders, "reminders")):
+                try:
+                    check(cfg)  # announce what is overdue (and start an owed result's fallback)
+                except Exception as e:
+                    _log(cfg, name, f"{what} check failed: {e}")
             if wait and not trouble:
                 until, wake = wait["deadline"], lambda: waits.check(cfg, name, wait)
                 st.update(waiting_for=waits.describe(wait), sleep_reason="waiting")
@@ -346,14 +368,15 @@ def loop(cfg: Config, name: str, once: bool = False) -> int:
                 until, wake = time.time() + cfg.loop.pause_between_s, None
                 st["sleep_reason"] = "pause between sessions"
             st.update(next_wake=waits.stamp(until), next_wake_ts=until)
-            _save(cfg, name, st)
+            _step(cfg, name, st, None)
+            _log(cfg, name, f"next session at {time.strftime('%H:%M:%SZ', time.gmtime(until))} ({st['sleep_reason']})")
             why = _sleep(cfg, name, until, wake)
             if why:
                 _log(cfg, name, f"woke early: {why}")
     finally:
         _log(cfg, name, "loop stopped")
         st = read_state(cfg, name)
-        for k in ("next_wake", "next_wake_ts", "waiting_for", "sleep_reason"):
+        for k in ("next_wake", "next_wake_ts", "waiting_for", "sleep_reason", *STEP_KEYS):
             st.pop(k, None)
         if st:
             _save(cfg, name, st)

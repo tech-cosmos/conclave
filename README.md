@@ -231,7 +231,7 @@ What's built in, so you don't have to ask:
 | `conclave status [--health] [--all] [--json]` | Per lane: working / waiting (for what) / sleeping (until when) / stalled / dead / paused (and whether a budget did it), last session and its cost, spend against the lane's budget, assignment, last post. Then the team's spend against its budget, questions for the Pope, unread messages, lock queues. `--health` adds failed pushes, limit exits, fast exits, unpushed work. |
 | `conclave watch [--every 1h] [--ping] [--detach]` | The steward on the box: writes `.conclave/WATCH.md` on a schedule and can ping you the summary. `--once` for cron, `--stop` to end it. |
 | `conclave tell <lane> "<msg>"` | A direct message, put into that lane's next session prompt (and it wakes a sleeping lane). Stays in `status` until `conclave ack <id>`. |
-| `conclave ask "<question>" [--wait]` / `asks` / `answer <id> "<text>"` | The Pope's queue: agents ask (you get notified), you answer from anywhere, the asker is woken with the answer. |
+| `conclave ask "<question>" [--recommend "..."] [--wait]` / `asks` / `answer <id> "<text>"` | The Pope's queue: agents ask (you get notified), with what they would do, you answer from anywhere, the asker is woken with the answer. |
 | `conclave assign <lane> <brief.md>` | Replace a lane's brief (the old one is archived). |
 | `conclave retire <lane>` | Stop a lane for good and hide it from `status`. |
 | `conclave wait --file/--board-line/--lock-free/--until/--answer/--job/--gate` · `conclave sleep 45m` | For Cardinals: start my next session when this holds. |
@@ -243,11 +243,15 @@ What's built in, so you don't have to ask:
 | `conclave spend [<provider> <amount> --owner --job]` | Money spent with providers, per owner, against optional caps. |
 | `conclave decisions [--since] [--by]` | Who decided what and when: the Pope, the operator, the Dean, answers, gate rules. |
 | `conclave devils "<brief>" [-f file] [--only name]...` | One Devils round, in parallel. Answers land in `.conclave/devils/`. |
+| `conclave restart <names> [--now]` | Replace a lane's loop that is alive but not moving (`status` says `stalled`, stuck on a pull or push). A running session is left alone unless `--now`. |
+| `conclave operator [note\|close\|schedule\|remind\|watcher\|drop]` | The operator's own state file (`.conclave/OPERATOR.md`): hard limits, standing approvals, what waits on the human, what the human decided, entries of record. Schedules and watchers are kept here too, not in a chat session. |
+| `conclave approve <name> "<what>" --by <human> [--scope] [--budget 6h\|$200] [--until]` · `--use 1.5h` · `--revoke` | Record an approval the human gave, with its scope, budget and expiry. Lanes see it in their prompt and draw on it; `status` shows what is left; every change is kept. |
+| `conclave handoff [--to <model>] [--judgement "..."]` · `--resume --model <m>` · `--emit-setup` | Write `.conclave/HANDOFF.md` for the next operator session from live state (lanes, branch tips, gates, locks, spend, Requests, approvals, schedules). The new session resumes with one command. |
 | `conclave pause [names] [--now]` | Stop after the current session (`--now` kills it). Warns about unpushed work. A reached budget does the same by itself. |
 | `conclave end [--out path]` | Stop everything, check every branch is pushed, write the report with what each lane spent (e.g. into your Obsidian vault). |
 | `conclave ping "<msg>"` | Notify the Pope: desktop, phone (`ntfy:<topic>`) or any command. |
-| `conclave board <section> "<line>" [--as pope\|dean]` | Post a line to COORD.md, stamped and signed by the CLI. Sections take any case or a prefix (`decisions`, `res`, `req`). |
-| `conclave board [section] --since last\|2h\|09:30 [--from name] [--json]` | Read the board in time order across sections; `last` = since you last asked. |
+| `conclave board <section> "<line>" [--as pope\|dean]` | Post a line to COORD.md, stamped and signed by the CLI. A time typed at the start of the text ("Pope 17:35Z: ...") is dropped. Sections take any case or a prefix (`decisions`, `res`, `req`). |
+| `conclave board [section] --since last\|2h\|09:30 [--from name] [--tz zone] [--json]` | Read the board in time order across sections; `last` = since you last asked. `--follow` keeps printing new posts as they come (a watcher to leave running); `--tz America/New_York` (or `[pope] tz`) shows times in your zone. |
 | `conclave lock <name> [--timeout min] [--log-dir d] [--on-acquire cmd] [--detach] -- <cmd>` | Run a command holding a shared lock (one GPU, one judge). `--detach` queues it so it survives the caller. |
 | `conclave logs <name>` · `conclave logs --scan [--redact]` | Tail a Cardinal's latest session transcript; or check every session log for keys and tokens before you publish them. |
 | `conclave dean` | Open your Dean agent with the playbook loaded. |
@@ -394,13 +398,45 @@ daytona = 1500
 `conclave spend modal 45 --owner dan --job m1` records it; the same `--job` again replaces the amount, so a
 job is never counted twice.
 
+## Handing the operator seat to a new session
+
+The operator (you, or an AI session steering for you from a laptop) runs out of context, restarts, or moves
+between models. Lanes never depend on it being online; what *it* needs is kept in the project too:
+
+```bash
+conclave operator note limits "the free Daytona credit cannot start GPU sandboxes"
+conclave ask "Raise the H200 budget to 6h?" --recommend "yes: seed 2 needs it" --as operator
+conclave approve h200 "H200 runs for the assembly track" --by shivam --scope conclave/bake --budget 5h --until 24h
+conclave approve h200 --budget 6h            # raised mid-run: kept on record, shown in `decisions`
+conclave approve h200 --use 1.5h             # a lane (or you) records what it used; `status` shows what is left
+conclave operator schedule hourly --cron "17 * * * *" --prompt-file prompts/hourly.md
+conclave operator remind fallback --at 2026-12-10T12:00Z --prompt "no verified result? launch the fallback"
+conclave operator watcher board --cmd "conclave board --follow --from dean"
+```
+
+`conclave operator` prints `.conclave/OPERATOR.md`, rebuilt from the project after every change: hard limits,
+standing approvals (who granted them and when, what is left), what waits on the human (open `ask`s with their
+recommendation), what the human decided, and entries of record (slots and their branch tips). A one-shot
+reminder is announced on the board and to you when due, by any loop or `watch`, so it outlives the session
+that set it.
+
+To hand over:
+
+1. The outgoing session: `conclave handoff --to <model> --judgement "what I would do next, and why"`. It writes
+   `.conclave/HANDOFF.md` from live state (lanes, branch tips, gates, locks, spend, open Requests, approvals,
+   the operator file, schedules with their full prompts) and posts that it is handing over.
+2. You restart on the new model and say "read .conclave/HANDOFF.md".
+3. The new session: `conclave handoff --resume --model <model>` posts that it took over and prints the
+   schedules and watchers to recreate; then `conclave status --health`.
+
 ## `status --json`
 
 `conclave status --json` is meant for scripts. Top level: `name`, `goal`, `now`, `stopped`, `cardinals`,
 `asks` (open questions), `messages` (unacknowledged), `locks` (`{name: [holder, waiters...]}`), `gates`
 (`name`, `state`: PASS / FAIL / awaiting judgement / no result yet, `rule`, `check`, `pinned`, `pinned_by`,
 `amended`, `stale`, `last`), `slots`, `peers` (with `presence`), `owes` (with `overdue_s`), `outbox`, `jobs`
-(open ones), `providers` (`provider`, `owner`, `usd`, `cap`, `left`), `claims`,
+(open ones), `providers` (`provider`, `owner`, `usd`, `cap`, `left`), `approvals` (live ones: `name`, `what`,
+`by`, `scope`, `budget`, `unit`, `used`, `left`, `until`, `gate`, `uses`), `claims`,
 `requests`, `pings`, and `spend` for the whole team: `usd`, `tokens`, `sessions`, `no_usd_sessions`,
 `unknown_sessions`, `budget_usd`, `budget_tokens`, `warn_at`, `unknown_lanes`, `text`. Each Cardinal:
 
@@ -409,6 +445,7 @@ job is never counted twice.
 | `state`, `detail` | `working`, `waiting`, `sleeping`, `stalled`, `dead`, `paused`, `retired`, `finished`, `not started`, and one sentence of why |
 | `pid`, `sessions`, `running`, `started` | loop process (null if none), session count, whether a session is running and since when |
 | `running_for_s`, `wakes_in_s`, `next_wake`, `waiting_for`, `sleep_reason` | timing of the current session or the current sleep |
+| `step`, `step_ts` | between sessions only: what the loop is doing (`pushing`, `checking budgets`...) and since when; a step that lasts 10 minutes makes the lane `stalled` |
 | `last_exit`, `last_result`, `last_duration_s`, `last_end`, `last_log`, `last_session` | how the last session ended: `ok`, `failed`, `timed out`, `auth failed`, `usage limit`, `runner missing` |
 | `paused_reason` | for a `paused` lane that a budget stopped: `budget: <who> reached its budget: <spent> of <limit>`; null otherwise |
 | `spend` | `usd`, `tokens` (sums over the sessions that reported them; **null = not reported, not zero**), `sessions`, `no_usd_sessions`, `unknown_sessions` (neither figure), `budget_usd`, `budget_tokens` (null = none), `reports` (`usd`, `tokens` or `unknown`: what this runner can report), `text` (the line `status` prints) |
@@ -431,7 +468,7 @@ read-only.
 
 ## Status
 
-`v0.3`: the loop, the board, the Devils, the skills, and local and remote compute all work. They're covered by
+`v0.4`: the loop, the board, the Devils, the skills, and local and remote compute all work. They're covered by
 tests that use a stand-in agent (`python -m unittest discover tests`), and were checked end to end with real
 Claude Code Cardinals and OpenRouter Devils, and in `v0.3.2` with `agy` Cardinals and Devils on a Google AI Pro
 sign-in. Cost tracking per Cardinal with a budget pause is in (USD for `claude`, tokens for `codex` and `agy`; the

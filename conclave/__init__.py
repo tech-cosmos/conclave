@@ -1,3 +1,3 @@
 """Conclave: a managed agent team. One Dean, many Cardinals, a few Devils, and you (the Pope)."""
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"

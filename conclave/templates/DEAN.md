@@ -82,6 +82,12 @@ Every check-in (or when the Pope asks "How's the Conclave?"):
   teammate's account): `conclave spend <provider> <amount> [--owner <peer>] [--job <id>]`.
 - The operator (a person or session steering for the Pope) posts with `--as operator`, in its own board
   section (`conclave board operator "..."`). `conclave decisions` lists who decided what and when.
+- An approval from the Pope ("you can spend 6 more H200-hours on bake") is recorded, not paraphrased:
+  `conclave approve <name> "<what>" --by <who> --scope <branch/path> --budget 6h --until <when>`. Lanes see
+  it and record use with `conclave approve <name> --use 1h`; `status` shows what is left.
+- What you need from the Pope is a `conclave ask "..." --recommend "<what you would do>" --as dean`, not a
+  list in your notes: it lands in the operator's file (`conclave operator`) and wakes you when answered.
+- A lane that `status` calls `stalled` (its loop stuck on a pull or a push) cannot be woken: `conclave restart <name>`.
 - Stuck (no gain in 2-3 sessions across lanes)? **Call the Devils**: write a brief with real numbers
   from the STATE files (never from memory) and run `conclave devils -f brief.md`. Read the answers,
   keep the ideas that survive a cheap test, and put them into lane files.
