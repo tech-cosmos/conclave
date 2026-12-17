@@ -30,7 +30,7 @@ veto**, so it's an **agent team you manage**:
 | | Role | Who plays it | What it does |
 |---|---|---|---|
 | <img src="https://raw.githubusercontent.com/tech-cosmos/conclave/main/docs/images/role-pope.jpg" width="72"> | **Pope** | **you** | Sets the goal, the finish line, the budget and the rules. Says yes or no to the big stuff. Gets pinged only for wins, decisions and "done". |
-| <img src="https://raw.githubusercontent.com/tech-cosmos/conclave/main/docs/images/role-dean.jpg" width="72"> | **Dean** | your agent (Claude Code, Codex...) with the `conclave` skill | Splits the work into lanes, starts and pauses Cardinals, **verifies every claimed win**, merges, keeps the board, and calls the Devils when the team is stuck. |
+| <img src="https://raw.githubusercontent.com/tech-cosmos/conclave/main/docs/images/role-dean.jpg" width="72"> | **Dean** | your agent (Claude Code, Codex...) with the `conclave` skill | Reads the judge, audits where the time goes, splits the work into lanes, starts and pauses Cardinals, **verifies every claimed win**, merges, keeps the board, and calls the Devils on plans, on wins and when the team is stuck. |
 | <img src="https://raw.githubusercontent.com/tech-cosmos/conclave/main/docs/images/role-cardinal.jpg" width="72"> | **Cardinals** | headless agent CLIs: `claude`, `codex`, `gemini`, `agy`, `opencode`, `aider`, or your own | One lane each, on their own branch. Fresh short sessions in a loop. **Test before building.** Commits state the measured numbers. |
 | <img src="https://raw.githubusercontent.com/tech-cosmos/conclave/main/docs/images/role-devil.jpg" width="72"> | **Devils** | *different* models, via any API | Devil's advocates. They get the team's real numbers and argue back: what's wrong with the plan, what nobody tried, what to stop doing. |
 
@@ -58,9 +58,11 @@ Then, in the repo you want to improve, say:
 
 > *Start a Conclave on making our search API 2x faster. Budget: 2 days and $40. Done when p95 is under 50 ms.*
 
-Your agent becomes **the Dean**. It reads the repo, finds or writes the command that measures the goal,
-records the baseline, picks a model for each role from the CLIs and keys you have, splits the work into
-lanes, checks the setup and starts the Cardinals. It asks you **once**, and only for what it can't decide
+Your agent becomes **the Dean**. It reads the repo and the code that judges the work (`JUDGE.md`: what is
+checked, what the clock covers), finds or writes the command that measures the goal, records the baseline,
+audits where the time goes and what the best possible number is (`AUDIT.md`), picks a model for each role
+from the CLIs and keys you have, cuts one lane per large share of the time, has the Devils attack that
+plan, checks the setup and starts the Cardinals. It asks you **once**, and only for what it can't decide
 itself: a missing finish line or budget, logins only you can do, gray-area rules.
 
 After that, ask in plain words:
@@ -182,6 +184,8 @@ conclave.toml              every role → runner / model / provider; compute; lo
 .conclave/
   CONCLAVE.md              the rules every Cardinal reads first (yours to edit)
   DEAN.md                  the Dean's playbook, filled in for this Conclave
+  JUDGE.md                 how the work is scored, quoted from the judge's code; the Dean writes it first
+  AUDIT.md                 where the time goes, the floor, faster paths that exist, what others published
   COORD.md                 the shared board: Pope's decisions · Claims · Results · Handoffs · Requests · Pings
   board-archive/<day>.md   older board lines (COORD.md keeps the newest 200 per section)
   messages.json            direct messages and questions for the Pope (`tell`, `ask`, `answer`)
@@ -200,7 +204,17 @@ conclave.toml              every role → runner / model / provider; compute; lo
 What's built in, so you don't have to ask:
 
 - **Test before building.** Every idea gets a cheap measurement and a pass mark first. Most die there,
-  and get logged as dead ends so nobody tries them twice.
+  and get logged as dead ends, with how they were tried (the call, where in the pipeline, the number, the
+  date), so nobody tries them twice and nobody inherits "X was not faster" as a fact.
+- **The judge's rules and your house rules are kept apart.** `rules` in `conclave.toml` are what the judge
+  or the organisers require (with where they say so); `house_rules` are your own, stricter preferences, each
+  with a reason and a review time. The Dean tells you what each house rule is likely costing; the Devils are
+  asked which one costs the most.
+- **Ask before merging, not before trying.** `[pope] ask_before_trying` (money, deleting, anything public)
+  blocks the work; `ask_before_merging` (changed numerics, sensitive paths) lets a lane build and measure
+  freely, and the ask reaches you with the number attached.
+- **A failed gate narrows the change before it kills it.** If a change fails only for some sizes or modes,
+  it is kept behind that condition and measured again.
 - **Every Cardinal keeps its own git trail**: its own branch, a one-page `STATE`, a long `NOTES` log,
   commits that state the measured numbers, pushed after every session.
 - **The board is safe for concurrent writers.** It uses a file lock and atomic replace, so ten Cardinals
@@ -235,10 +249,10 @@ What's built in, so you don't have to ask:
 | `conclave assign <lane> <brief.md>` | Replace a lane's brief (the old one is archived). |
 | `conclave retire <lane>` | Stop a lane for good and hide it from `status`. |
 | `conclave wait --file/--board-line/--lock-free/--until/--answer/--job/--gate` · `conclave sleep 45m` | For Cardinals: start my next session when this holds. |
-| `conclave gate <name> --rule "..." [--check "<expr>"]` · `conclave result <gate> k=v ...` | Pin an acceptance rule before the results; lanes post numbers and get PASS / FAIL against it. `--amend` records a visible rule change; `--judge pass\|fail` for rules in words. |
+| `conclave gate <name> --rule "..." [--check "<expr>"] [--stage free\|cheap\|full]` · `conclave result <gate> k=v ...` | Pin an acceptance rule before the results; lanes post numbers and get PASS / FAIL against it. `--amend` records a visible rule change; `--judge pass\|fail` for rules in words; `--stage` marks the step of the proof ladder. |
 | `conclave owe <who> "<result>" --by <when> --else "..."` · `owe done <id>` | A result someone owes by a time, with a fallback that is announced (and sent to a lane with `--else-tell`) when it is overdue. Kept in the project, checked by every loop. |
 | `conclave peer add\|set\|sync\|outbox\|send\|drop\|remove` | Teammates outside Conclave: presence, their GitHub issue comments onto the board, messages for them held until you approve. |
-| `conclave slot <name> [--owner --branch --status] [--claim] [--free]` | Who holds which scarce place (a track, a judge slot). A claim on a held slot is refused. |
+| `conclave slot <name> [--owner --branch --status] [--entrants N --best X] [--claim] [--free]` | Who holds which scarce place (a track, a judge slot), and how crowded it is: entrants so far, the best published result. A claim on a held slot is refused. |
 | `conclave run --on <executor> <script> [-- args]` · `conclave jobs` · `conclave job <id> ...` | Jobs on compute outside the box, through executors you define. Unreachable ones become requests to the operator. |
 | `conclave spend [<provider> <amount> --owner --job]` | Money spent with providers, per owner, against optional caps. |
 | `conclave decisions [--since] [--by]` | Who decided what and when: the Pope, the operator, the Dean, answers, gate rules. |
@@ -352,6 +366,17 @@ it never runs code. A pinned rule is never edited: `--amend` adds a new version,
 changed and which results were judged under the old one. A rule in words only is judged by a person
 (`conclave gate <name> --judge pass --why "..."`).
 
+**Prove cheapest first.** The playbook proves an idea in three steps, a gate for each: free (a local
+correctness check), cheap (the smallest paid run, on a few points), full (the judged measurement). Mark them
+with `--stage free|cheap|full`; `status` shows the stage, so you can see which ideas are stuck between steps.
+A standing approval lets the full run start as soon as the cheap one passes its bar:
+
+```bash
+conclave gate probe --rule "probe at least 1.3x on 3 points" --check "speedup >= 1.3" --stage cheap
+conclave approve full-row "run the full row if probe >= 1.3x" --by shivam --budget '$50' --gate probe
+conclave gate probe --stage full      # move a gate to the next step; the rule itself is unchanged
+```
+
 **Peers** are teammates who work outside Conclave, with their own agent:
 
 ```bash
@@ -433,8 +458,9 @@ To hand over:
 
 `conclave status --json` is meant for scripts. Top level: `name`, `goal`, `now`, `stopped`, `cardinals`,
 `asks` (open questions), `messages` (unacknowledged), `locks` (`{name: [holder, waiters...]}`), `gates`
-(`name`, `state`: PASS / FAIL / awaiting judgement / no result yet, `rule`, `check`, `pinned`, `pinned_by`,
-`amended`, `stale`, `last`), `slots`, `peers` (with `presence`), `owes` (with `overdue_s`), `outbox`, `jobs`
+(`name`, `state`: PASS / FAIL / awaiting judgement / no result yet, `rule`, `check`, `stage`, `pinned`, `pinned_by`,
+`amended`, `stale`, `last`), `slots` (with `entrants`, `best` when set), `briefs_unfilled` (`JUDGE.md` / `AUDIT.md`
+not written yet), `setup_warnings` (the same, once lanes are running), `peers` (with `presence`), `owes` (with `overdue_s`), `outbox`, `jobs`
 (open ones), `providers` (`provider`, `owner`, `usd`, `cap`, `left`), `approvals` (live ones: `name`, `what`,
 `by`, `scope`, `budget`, `unit`, `used`, `left`, `until`, `gate`, `uses`), `claims`,
 `requests`, `pings`, and `spend` for the whole team: `usd`, `tokens`, `sessions`, `no_usd_sessions`,

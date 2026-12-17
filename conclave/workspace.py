@@ -3,6 +3,7 @@
 .conclave/
   CONCLAVE.md          rules every Cardinal reads first (generated from conclave.toml, then yours to edit)
   DEAN.md              the Dean's playbook
+  JUDGE.md, AUDIT.md   how the work is scored, and where the time goes; the Dean writes both before lanes split
   COORD.md             the shared board: Pope's decisions, claims, results, handoffs, requests
   board-archive/       older board lines, one file per day; board-notes/ holds posts too long for one line
   messages.json        direct messages (`tell`) and questions for the Pope (`ask` / `answer`)
@@ -39,6 +40,8 @@ from pathlib import Path
 from conclave.config import Config, Member
 
 LANE_PLACEHOLDER = "(The Dean writes this lane.)"
+BRIEF_PLACEHOLDER = "(The Dean fills this in before lanes are split. Delete this line when it is done.)"
+BRIEFS = ("JUDGE.md", "AUDIT.md")  # written by the Dean before the lanes are split; see unfilled()
 BOARD_SECTIONS = ["Pope's decisions", "Operator", "Claims", "Results", "Handoffs", "Requests", "Peers", "Pings"]
 
 
@@ -105,8 +108,22 @@ def lane_file(cfg: Config, m: Member) -> Path:
     return cfg.workdir / "lanes" / f"{m.name}.md"
 
 
-def bullet(items: list[str]) -> str:
-    return "\n".join(f"- {i}" for i in items) if items else "- (none yet: the Pope adds them here)"
+def bullet(items: list[str], empty: str = "- (none yet: the Pope adds them here)") -> str:
+    return "\n".join(f"- {i}" for i in items) if items else empty
+
+
+def unfilled(cfg: Config) -> list[str]:
+    """The briefs (JUDGE.md, AUDIT.md) that are missing or still say the Dean has not filled them in."""
+    out = []
+    for name in BRIEFS:
+        p = cfg.workdir / name
+        try:
+            if BRIEF_PLACEHOLDER not in p.read_text():
+                continue
+        except OSError:
+            pass
+        out.append(name)
+    return out
 
 
 def cardinal_table(cfg: Config) -> str:
@@ -137,7 +154,9 @@ def scaffold(cfg: Config, overwrite: bool = False) -> list[Path]:
         (w / sub).mkdir(parents=True, exist_ok=True)
     common = dict(
         name=cfg.name, goal=cfg.goal or "(set goal in conclave.toml)", done_when=cfg.done_when or "(not set)",
-        budget=cfg.budget or "(not set)", rules=bullet(cfg.rules), approve=bullet(cfg.pope.approve),
+        budget=cfg.budget or "(not set)", rules=bullet([r.text() for r in cfg.rules]),
+        house_rules=bullet([r.text() for r in cfg.house_rules], "- (none)"), approve=bullet(cfg.pope.approve),
+        merge=bullet(cfg.pope.ask_before_merging, "- (none set: the Dean merges verified wins on its own)"),
         cardinals=cardinal_table(cfg), root=str(cfg.root), workdir=str(w), base_branch=cfg.base_branch,
         locks=", ".join(cfg.compute.locks) or "(none)", date=utcnow(), max_line=str(cfg.board.max_line or 2000),
         limits=limits_text(cfg),
@@ -152,6 +171,8 @@ def scaffold(cfg: Config, overwrite: bool = False) -> list[Path]:
     put(w / "CONCLAVE.md", render("CONCLAVE.md", **common))
     put(w / "DEAN.md", render("DEAN.md", **common))
     put(w / "COORD.md", render("COORD.md", **common))
+    for name in BRIEFS:
+        put(w / name, render(name, **common))
     for c in cfg.cardinals:
         lf = lane_file(cfg, c)
         if c.lane and lf.exists() and LANE_PLACEHOLDER in lf.read_text():

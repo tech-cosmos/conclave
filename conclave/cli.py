@@ -18,7 +18,7 @@ from conclave.config import CONFIG_NAME, NAME_RE, ConfigError, Config, find_root
 from conclave.providers import ProviderError, chat
 from conclave.workspace import (BOARD_SECTIONS, LANE_PLACEHOLDER, board_entries, board_new, board_post, board_section,
                                 branch, git, has_remote, is_git_repo, lane_file, local_time, scaffold, section_name,
-                                strip_lead_time, unpushed, utcnow, worktree)
+                                strip_lead_time, unfilled, unpushed, utcnow, worktree)
 
 C = {"b": "\033[1m", "d": "\033[2m", "r": "\033[31m", "g": "\033[32m", "y": "\033[33m", "x": "\033[0m"}
 if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
@@ -80,6 +80,14 @@ def cmd_init(a: argparse.Namespace) -> int:
     goal = ask("Goal", a.goal or "Make <something> measurably better", y)
     done = ask("Done when", a.done_when or "<a number you can measure>", y)
     budget = ask("Budget (money, hours, scarce runs)", a.budget or "2 days, $20 of API calls", y)
+    say("{d}Rules come in two kinds: the judge's or organisers' (what is actually checked), and your own house rules "
+        "(stricter preferences). The team is told which is which, and you are asked what each house rule costs.{x}")
+    judge_rules, house = getattr(a, "rule", None), getattr(a, "house_rule", None)  # None: not given, so ask
+    if judge_rules is None:
+        judge_rules = [ask("A rule of the judge or the organisers (blank = none for now)", "", y)]
+    if house is None:
+        house = [ask("A house rule of your own, stricter than the judge asks (blank = none)", "", y)]
+    judge_rules, house = [r for r in judge_rules if r.strip()], [r for r in house if r.strip()]
 
     installed = [r for r in runners.BINARIES if shutil.which(runners.BINARIES[r])]
     keys = [k for k in KNOWN_KEYS if os.environ.get(k[0])]
@@ -118,14 +126,27 @@ def cmd_init(a: argparse.Namespace) -> int:
         "# budget_tokens = 0     # optional cap in tokens (use this, or an API-equivalent budget_usd, on a subscription)",
         "# budget_warn_at = 0.8  # you are warned at this fraction of a cap",
         f"base_branch = {q(base)}",
+        "# rules: what the judge or the organisers require. A table form names where it is written:",
+        '#   { rule = "loss within 1% of the reference", source = "judge/score.py:88" }',
         "rules = [",
-        '  "Test before building: every idea gets a cheap measurement and a pass mark first.",',
         '  "Real improvements only: no gaming the metric, no editing the benchmark.",',
+        *[f"  {q(r)}," for r in judge_rules],
+        "]",
+        "# house_rules: your own, stricter than the judge asks. Each has a reason and a time to look at it again;",
+        "# the Dean tells you what each is likely costing in the judged number.",
+        '#   { rule = "bit-identical outputs only", why = "upstream-mergeable", review = "day 3" }',
+        "house_rules = [",
+        *[f"  {{ rule = {q(r)}, why = \"\", review = \"day 3\" }}," for r in house],
         "]",
         "",
         "[pope]",
         'notify = "desktop"   # none | desktop | ntfy:<topic> | command:<shell cmd using {message}>',
         '# tz = "America/New_York"   # show board times in your timezone (they are stored in UTC)',
+        "# ask_before_trying: the team asks you before even starting these (default: rule changes, deleting,",
+        "# anything public, new logins, spending past the budget).",
+        "# ask_before_merging: built and measured freely on a lane's branch; your yes is needed only before the",
+        "# Dean merges it, and the ask comes with the measured result.",
+        '# ask_before_merging = ["changes to numerics or outputs", "the core training loop"]',
         "",
         "# ---- Providers: where models live. kind = openai (any OpenAI-compatible URL) or anthropic.",
     ]
@@ -195,7 +216,7 @@ def cmd_init(a: argparse.Namespace) -> int:
     (root / CONFIG_NAME).write_text("\n".join(lines) + "\n")
     cfg = load(root)
     scaffold(cfg)
-    say(f"\n{{g}}Wrote {CONFIG_NAME} and .conclave/{{x}} (CONCLAVE.md, DEAN.md, COORD.md, lanes/).")
+    say(f"\n{{g}}Wrote {CONFIG_NAME} and .conclave/{{x}} (CONCLAVE.md, DEAN.md, COORD.md, JUDGE.md, AUDIT.md, lanes/).")
     if getattr(a, "demo", False):
         return 0
     say("Next: {b}conclave doctor{x}, then let the Dean refine the lanes and run {b}conclave start{x}.")
@@ -245,6 +266,7 @@ def cmd_demo(a: argparse.Namespace) -> int:
     a.done_when = "slow.py prints the same primes= line in under 1/20 of the baseline time"
     a.budget = "one short session, well under $1"
     a.lane = "Speed up count_primes in slow.py"
+    a.rule, a.house_rule = ["The primes= line slow.py prints must not change"], []
     a.cheap_models, a.demo = CHEAP_MODELS, True
     if cmd_init(a):
         return 1
@@ -717,6 +739,10 @@ def status_data(cfg: Config, all_: bool = False) -> dict:
     out["jobs"] = [j for j in jobs.all_(cfg) if j["state"] in jobs.OPEN]
     out["providers"] = spend.ledger(cfg)
     out["approvals"] = [{k: v for k, v in ap.items() if k != "history"} for ap in seat.approvals(cfg, live_only=True)]
+    running = [c["name"] for c in out["cardinals"] if c["pid"]]
+    out["briefs_unfilled"] = unfilled(cfg)  # JUDGE.md / AUDIT.md the Dean has not written yet
+    out["setup_warnings"] = [f"{n} is still empty and {len(running)} lane(s) are running: the Dean writes it before "
+                             "lanes are split (DEAN.md, section 2)" for n in out["briefs_unfilled"]] if running else []
     out["claims"] = board_section(cfg, "Claims")
     out["requests"] = board_section(cfg, "Requests")
     out["pings"] = board_section(cfg, "Pings")[-3:]
@@ -771,6 +797,9 @@ def cmd_status(cfg: Config, a: argparse.Namespace) -> int:
                    f" · unpushed: {h['unpushed'] or 'nothing'}" if h["pushing"] else " · pushing is off"))
             if h["last_push_error"]:
                 say(f"    {{r}}push error: {h['last_push_error'][:160]}{{x}}")
+    if a.health:
+        for w in d["setup_warnings"]:
+            say(f"  {{y}}{w}{{x}}")
     hidden = sum(retired(cfg, c.name) for c in cfg.cardinals) if not a.all else 0
     if hidden:
         say(f"  {{d}}{hidden} retired lane(s) hidden; --all shows them{{x}}")
@@ -1231,16 +1260,23 @@ def cmd_ack(cfg: Config, a: argparse.Namespace) -> int:
 
 def cmd_gate(cfg: Config, a: argparse.Namespace) -> int:
     if a.name and a.rule:
-        g = gates.define(cfg, a.name, a.rule, a.check, whoami(cfg, a.sender), amend=a.amend)
+        g = gates.define(cfg, a.name, a.rule, a.check, whoami(cfg, a.sender), amend=a.amend, stage=a.stage)
         v = g["versions"][-1]
         n = len(g["versions"])
         say(f"{{g}}gate {a.name}{{x}} {'amended (version ' + str(n) + ', the earlier rule stays on record)' if n > 1 else 'pinned'} "
-            f"{v['at']} by {v['by']}: {v['rule']}")
+            f"{v['at']} by {v['by']}" + (f" [stage {g['stage']}]" if g.get("stage") else "") + f": {v['rule']}")
         say(f"  judged by Conclave from the numbers: {v['check']}" if v["check"] else
             "  no --check, so a person judges it: conclave gate " + a.name + " --judge pass|fail --why \"...\"")
         board_post(cfg, "Pope's decisions" if v["by"] == "pope" else "Operator" if v["by"] == "operator" else "Results",
-                   v["by"], f"gate {a.name} {'AMENDED to' if n > 1 else 'pinned'}: {v['rule']}"
+                   v["by"], f"gate {a.name} {'AMENDED to' if n > 1 else 'pinned'}"
+                   + (f" ({g['stage']})" if g.get("stage") else "") + f": {v['rule']}"
                    + (f" [check: {v['check']}]" if v["check"] else ""))
+        return 0
+    if a.name and a.stage and not a.judge:
+        gates.set_stage(cfg, a.name, a.stage)
+        who = whoami(cfg, a.sender)
+        say(f"gate {a.name}: stage {a.stage} (the rule is unchanged)")
+        board_post(cfg, "Results", who, f"gate {a.name} moved to stage {a.stage}")
         return 0
     if a.name and a.judge:
         r = gates.judge(cfg, a.name, a.judge, a.why or "", whoami(cfg, a.sender), a.result)
@@ -1270,7 +1306,7 @@ def cmd_gate(cfg: Config, a: argparse.Namespace) -> int:
 def _gate_line(g: dict) -> str:
     col = {"PASS": "g", "FAIL": "r"}.get(g["state"], "y")
     last = g["last"]
-    s = f"  {{b}}{g['name']}{{x}}: {{{col}}}{g['state']}{{x}}"
+    s = f"  {{b}}{g['name']}{{x}}" + (f" [{g['stage']}]" if g.get("stage") else "") + f": {{{col}}}{g['state']}{{x}}"
     if last:
         s += f"  {gates.numbers(last)} ({last['by']}, {last['at']})"
     s += f"  {{d}}rule pinned {g['pinned']} by {g['pinned_by']}: {g['rule'][:160]}{{x}}"
@@ -1295,11 +1331,12 @@ def cmd_result(cfg: Config, a: argparse.Namespace) -> int:
 
 
 def cmd_slot(cfg: Config, a: argparse.Namespace) -> int:
-    changing = a.owner or a.branch or a.status or a.note or a.free or a.claim
+    changing = (a.owner or a.branch or a.status or a.note or a.free or a.claim or a.entrants is not None
+                or a.best is not None)
     if a.name and changing:
         who = whoami(cfg, a.sender)
         s = gates.slot_set(cfg, a.name, who, owner=a.owner, branch=a.branch, status=a.status, note=a.note,
-                           free=a.free, claim=a.claim, force=a.force)
+                           free=a.free, claim=a.claim, force=a.force, entrants=a.entrants, best=a.best)
         say(f"slot {a.name}: {_slot_text(s)}")
         board_post(cfg, "Results", who, f"slot {a.name}: {_slot_text(s)}")
         return 0
@@ -1319,7 +1356,9 @@ def cmd_slot(cfg: Config, a: argparse.Namespace) -> int:
 def _slot_text(s: dict) -> str:
     return " · ".join(filter(None, [f"owner {s['owner']}" if s.get("owner") else "free",
                                     f"branch {s['branch']}" if s.get("branch") else "", s.get("status") or "",
-                                    s.get("note") or ""]))
+                                    s.get("note") or "",
+                                    f"{s['entrants']} entrant(s)" if s.get("entrants") is not None else "",
+                                    f"best published {s['best']}" if s.get("best") else ""]))
 
 
 # ---------------------------------------------------------------- peers / owed results
@@ -1808,6 +1847,9 @@ def parser() -> argparse.ArgumentParser:
     for f in ("name", "goal", "done-when", "budget"):
         i.add_argument(f"--{f}")
     i.add_argument("--cardinals", type=int)
+    i.add_argument("--rule", action="append", metavar="TEXT", help="a rule of the judge or the organisers (repeatable)")
+    i.add_argument("--house-rule", action="append", metavar="TEXT",
+                   help="a rule of your own, stricter than the judge asks (repeatable)")
 
     x = s.add_parser("demo", help="try it: a throwaway repo, the wizard pre-filled, one short Cardinal session")
     x.add_argument("dir", nargs="?", help="an empty folder (default: a new temp folder)")
@@ -1913,6 +1955,9 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--judge", choices=["pass", "fail"], help="a person's verdict on the latest result (no --check)")
     x.add_argument("--why", help="with --judge")
     x.add_argument("--result", type=int, metavar="N", help="with --judge: which result (default: the latest)")
+    x.add_argument("--stage", choices=list(gates.STAGES),
+                   help="the proof rung this gate stands for: free (local check), cheap (smallest paid run), full "
+                        "(the judged measurement); alone, it moves an existing gate to that rung")
     x.add_argument("--json", action="store_true")
     as_(x)
     x = s.add_parser("result", help="post numbers against a gate: conclave result <gate> dev3=0.82 min_area=0.1")
@@ -1928,6 +1973,8 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--claim", action="store_true", help="take it for yourself; refused if someone else holds it")
     x.add_argument("--free", action="store_true")
     x.add_argument("--force", action="store_true", help="reassign a slot someone else holds")
+    x.add_argument("--entrants", type=int, metavar="N", help="how many have entered this place so far")
+    x.add_argument("--best", metavar="RESULT", help="the best published result there, e.g. \"3.2x\"")
     x.add_argument("--json", action="store_true")
     as_(x)
     x = s.add_parser("peer", help="teammates outside Conclave: presence, their GitHub comments, messages for them",

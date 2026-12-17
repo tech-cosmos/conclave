@@ -21,7 +21,27 @@ checks it with `agy login --status`.
 
 In the target repo: `conclave init` (interactive), or non-interactive:
 `conclave init --yes --goal "..." --done-when "..." --budget "..." --cardinals 3`.
-It detects installed CLIs and API keys and writes `conclave.toml` plus `.conclave/`.
+It detects installed CLIs and API keys and writes `conclave.toml` plus `.conclave/`. Add
+`--rule "..."` (the judge's or organisers' rules) and `--house-rule "..."` (the Pope's own), each repeatable.
+
+Rules come in two lists, rendered under separate headings so a Cardinal can tell a rule of the competition
+from a preference:
+
+```toml
+[conclave]
+rules = [                       # what the judge or the organisers require; a table names where it is written
+  { rule = "loss within 1% of the reference on the first step", source = "judge/score.py:88" },
+]
+house_rules = [                 # the Pope's own; the Dean reports what each is costing at its review time
+  { rule = "bit-identical outputs only", why = "upstream-mergeable", review = "day 3" },
+]
+
+[pope]
+ask_before_trying = ["deleting anything", "anything public", "spending past the budget"]   # blocks the work
+ask_before_merging = ["changed numerics", "the core training loop"]   # built freely; yes before the merge
+```
+
+Plain strings still work in both lists, and `approve` is still read as `ask_before_trying`.
 
 ## 3. Wire roles to models: the two ideas
 

@@ -112,12 +112,33 @@ class Executor:
 @dataclass
 class Pope:
     notify: str = "desktop"  # none | desktop | ntfy:<topic> | command:<shell command with {message}>
+    # Ask before even trying these (money, deleting, anything outward-facing). In conclave.toml this list is
+    # `ask_before_trying`; `approve` is its older name and still read.
     approve: list[str] = field(default_factory=lambda: [
         "rule changes", "deleting or withdrawing anything", "anything public (posts, emails, releases)",
         "new logins or credentials", "spending past the budget",
     ])
+    # Built and measured freely on a lane's own branch; the Pope's yes is needed only before the Dean merges it.
+    ask_before_merging: list[str] = field(default_factory=list)
     else_run: bool = False  # may `conclave owe --else-run` start a command unattended when a result is overdue
     tz: str = ""  # show board and decision times in this timezone (e.g. "America/New_York"); stored times stay UTC
+
+
+@dataclass
+class Rule:
+    """A rule of the judge or the organisers (`rules`), or one of the Pope's own (`house_rules`).
+    A house rule carries why it exists and when it is reviewed, so its cost can be weighed."""
+
+    rule: str
+    source: str = ""  # rules: where it is written (a file and line, a page)
+    why: str = ""  # house rules: what it protects
+    review: str = ""  # house rules: when the Pope looks at it again ("day 3", a date)
+
+    def text(self) -> str:
+        extra = "; ".join(filter(None, [f"source: {self.source}" if self.source else "",
+                                        f"why: {self.why}" if self.why else "",
+                                        f"review: {self.review}" if self.review else ""]))
+        return f"{self.rule} ({extra})" if extra else self.rule
 
 
 @dataclass
@@ -127,7 +148,7 @@ class Config:
     goal: str
     done_when: str
     budget: str  # the Pope's words (money, hours, scarce runs), quoted to every agent
-    rules: list[str]
+    rules: list[Rule]  # the judge's or the organisers' rules
     base_branch: str
     providers: dict[str, Provider]
     dean: Member
@@ -146,6 +167,7 @@ class Config:
     budget_warn_at: float = 0.8  # the Pope is warned at this fraction of a budget (0 = no warning)
     executors: dict[str, Executor] = field(default_factory=dict)
     caps: dict[str, float] = field(default_factory=dict)  # opt-in: "provider" or "provider:owner" -> USD
+    house_rules: list[Rule] = field(default_factory=list)  # the Pope's own, stricter than the judge asks
 
     @property
     def workdir(self) -> Path:
@@ -221,6 +243,24 @@ def _amount(d: dict, key: str, where: str, top: float | None = None) -> float:
     return v
 
 
+def _rules(items, key: str) -> list[Rule]:
+    """A list of strings, or of tables: rules = [{ rule = "...", source = "..." }], house_rules = [{ rule = "...",
+    why = "...", review = "..." }]."""
+    allowed = {"rule", "source"} if key == "rules" else {"rule", "why", "review"}
+    if not isinstance(items, list):
+        raise ConfigError(f"[conclave] {key} must be a list")
+    out = []
+    for it in items:
+        if isinstance(it, str):
+            out.append(Rule(it))
+        elif isinstance(it, dict) and isinstance(it.get("rule"), str) and set(it) <= allowed:
+            out.append(Rule(**{k: str(v) for k, v in it.items()}))
+        else:
+            raise ConfigError(f"[conclave] {key}: each item is a string or {{ {', '.join(sorted(allowed))} }} "
+                              f"with rule set, not {it!r}")
+    return out
+
+
 def _member(d: dict, role: str, default_name: str) -> Member:
     known = {"name", "runner", "model", "provider", "lane", "paths", "command", "args", "env", "persona",
              "budget_usd", "budget_tokens"}
@@ -283,7 +323,11 @@ def load(root: Path | None = None) -> Config:
 
     lp = raw.get("loop", {})
     loop = Loop(**{k: lp[k] for k in Loop.__dataclass_fields__ if k in lp})
-    pp = raw.get("pope", {})
+    pp = dict(raw.get("pope", {}))
+    if "ask_before_trying" in pp:
+        if "approve" in pp:
+            raise ConfigError("[pope]: ask_before_trying is the new name of approve; keep one of them")
+        pp["approve"] = pp.pop("ask_before_trying")
     pope = Pope(**{k: pp[k] for k in Pope.__dataclass_fields__ if k in pp})
     bd, lm = raw.get("board", {}), raw.get("limits", {})
     board = Board(**{k: bd[k] for k in Board.__dataclass_fields__ if k in bd})
@@ -291,11 +335,12 @@ def load(root: Path | None = None) -> Config:
 
     cfg = Config(
         root=root, name=c.get("name", root.name), goal=c.get("goal", ""), done_when=c.get("done_when", ""),
-        budget=c.get("budget", ""), rules=list(c.get("rules", [])), base_branch=c.get("base_branch", "main"),
+        budget=c.get("budget", ""), rules=_rules(c.get("rules", []), "rules"), base_branch=c.get("base_branch", "main"),
         providers=providers, dean=dean, cardinals=cardinals, devils=devils, compute=compute, loop=loop, pope=pope,
         board=board, limits=limits, env_file=c.get("env_file", ""),
         budget_usd=_amount(c, "budget_usd", "[conclave]"), budget_tokens=int(_amount(c, "budget_tokens", "[conclave]")),
         budget_warn_at=_amount({"budget_warn_at": 0.8, **c}, "budget_warn_at", "[conclave]", top=1),
+        house_rules=_rules(c.get("house_rules", []), "house_rules"),
     )
     for ename, e in raw.get("executors", {}).items():
         extra = set(e) - (set(Executor.__dataclass_fields__) - {"name"})

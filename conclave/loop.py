@@ -34,6 +34,13 @@ SESSION_PROMPT = (
     "your last session, oldest first.\n"
     "{inbox}"
     "Then do the next cycle of work as they describe, commit with measured numbers, update your notes, and stop.\n"
+    "{workdir}/JUDGE.md says how the work is scored and {workdir}/AUDIT.md where the time goes: rank ideas by the "
+    "share of measured time they remove, and keep one that replaces a slow path instead of tuning it. "
+    "A FAIL against a gate narrows the change before it kills it: if it fails only under some condition (a size, "
+    "a shape, a mode), keep it behind that condition, leave the old path for the rest, and post a new result. "
+    "Write a dead end with how it was tried (the exact call or setting, where in the pipeline, the number, the "
+    "date); a dead end inherited without these is a claim to re-check, not a fact.\n"
+    "{rules}"
     "If the next step depends on something that is not finished yet (a long job, another lane's result, a "
     "shared lock, an answer from the Pope), do not just exit to look again later: as your last command run "
     "`conclave wait` with what you are waiting for (`--file <path>`, `--board-line <regex>`, `--lock-free <name>`, "
@@ -177,12 +184,25 @@ def _limits_text(cfg: Config) -> str:
     return f"Limits of this box: {'; '.join(parts)}.\n" if parts else ""
 
 
+def _rules_text(cfg: Config) -> str:
+    """House rules and the ask-before-merging list, which a running team must see even if CONCLAVE.md predates them."""
+    out = []
+    if cfg.house_rules:
+        out.append("House rules (the Pope's own, stricter than the judge asks; if one is costing the judged number, "
+                   "say how much under Requests): " + "; ".join(r.text() for r in cfg.house_rules) + ".")
+    if cfg.pope.ask_before_merging:
+        out.append("Build and measure these freely on your branch; the Pope's yes is needed only before they are "
+                   "merged, so ask with the measured result: " + "; ".join(cfg.pope.ask_before_merging) + ".")
+    return "".join(f"{ln}\n" for ln in out)
+
+
 def _team_text(cfg: Config, name: str) -> str:
     """Gates, slots, outside compute, peers and owed results, only where the project has any."""
     out = []
     gs = gates.overview(cfg)
     if gs:
-        rows = "; ".join(f"{g['name']} ({g['state']}): {g['rule'][:140]}" for g in gs)
+        rows = "; ".join(f"{g['name']} ({g['state']}{', ' + g['stage'] if g.get('stage') else ''}): {g['rule'][:140]}"
+                         for g in gs)
         out.append(f"Gates, acceptance rules pinned before the results: {rows}. Post your numbers with `conclave result "
                    "<gate> name=number ...`; a FAIL is a result to report, never a rule to reword.")
     sl = gates.slots(cfg)
@@ -215,9 +235,11 @@ def _fresh(cfg: Config) -> Config:
 
 
 def run_session(cfg: Config, m: Member, wt: Path, i: int) -> tuple[int, float, Path]:
+    now_cfg = _fresh(cfg)
     prompt = SESSION_PROMPT.format(name=m.name, workdir=cfg.workdir, lane=lane_file(cfg, m), now=utcnow(), i=i,
                                    inbox=_inbox_text(cfg, m.name, i), limits=_limits_text(cfg),
-                                   budget=spend.prompt_line(_fresh(cfg), m.name), team=_team_text(_fresh(cfg), m.name))
+                                   budget=spend.prompt_line(now_cfg, m.name), team=_team_text(now_cfg, m.name),
+                                   rules=_rules_text(now_cfg))
     argv, extra = runners.build(cfg, m, prompt, mode="work")
     env = {**os.environ, **extra, "CONCLAVE_SESSION": str(i), "CONCLAVE_LOCK_DIR": str(cfg.workdir / "run")}
     log = cfg.workdir / "logs" / f"{m.name}-{time.strftime('%m%dT%H%M', time.gmtime())}-{i}.log"

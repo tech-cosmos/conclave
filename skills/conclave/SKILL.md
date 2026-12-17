@@ -30,20 +30,32 @@ logins only they can do.
    opencode aider`, and check which API keys are set (`env | grep -o '^[A-Z_]*API_KEY'`; never print values).
 2. Check the Pope's checklist in ONE message, asking only for what's still missing: finish line (a number),
    deadline, budget and scarce limits, compute (local or remote box/GPU), logins only they can do (never
-   log in for them), rules and gray areas, how to ping them. No git remote? Set `loop.push = false` and
+   log in for them), rules in two lists (the judge's or organisers' `rules`, and their own `house_rules`,
+   each with a reason and a review time), what needs a yes before trying and what only before merging
+   (`[pope] ask_before_trying` / `ask_before_merging`), how to ping them. No git remote? Set `loop.push = false` and
    say so, don't block on it.
 3. If `conclave.toml` is missing: `conclave init --yes --goal "..." --done-when "..." --budget "..."
    --cardinals <n>`. Then edit `conclave.toml`: name each Cardinal after its lane, set `runner`, `model`
    and `provider` per role, and the Devils (see the `conclave-setup` skill).
-4. Find or write **the measurement**: one command that prints the number. Run it; record the baseline
-   under "Pope's decisions" in `.conclave/COORD.md`.
-5. Split the work into lanes that don't touch the same files. One Cardinal per lane; fewer, well-separated
-   lanes beat many. Write `.conclave/lanes/<name>.md` for each: purpose, paths, first steps, pass mark.
-   Shared rules go in `.conclave/CONCLAVE.md`.
-6. Match models to lanes: strongest model on the hardest lane, cheap models on mechanical lanes.
+4. **Read the judge**: open the code or rules that score the work and fill in `.conclave/JUDGE.md` (what is
+   checked for correctness, what the clock covers and leaves out, how points are averaged, how entries are
+   grouped and ranked, what is not checked), quoting file and line. Anything stricter is a house rule.
+5. Find or write **the measurement**: one command that prints the number the way the judge computes it.
+   Run it; record the baseline under "Pope's decisions" in `.conclave/COORD.md`.
+6. **Audit before you split**: fill in `.conclave/AUDIT.md`: where the time goes (a share per part), the
+   floor (the best the number could be, as a number), faster paths already in the repo or its
+   dependencies, what others have published. Set `done_when` from the floor and the published numbers.
+   Several places to enter? `conclave slot <place> --entrants N --best X` for each before choosing.
+7. Cut lanes from AUDIT.md: one per large share of the time, not one per module, and lanes that don't
+   touch the same files. One Cardinal per lane; fewer, well-separated lanes beat many. Write
+   `.conclave/lanes/<name>.md` for each: purpose, the AUDIT.md line it attacks, paths, first steps, pass
+   mark. Shared rules go in `.conclave/CONCLAVE.md`.
+8. **Call the Devils on AUDIT.md and the lane split** before any lane starts.
+9. Match models to lanes: strongest model on the hardest lane, cheap models on mechanical lanes.
    Devils must be *different* models from the Cardinals.
-7. `conclave doctor --ping`: fix every `!!` yourself unless it needs their login or key. Then
-   `conclave start`. Tell the Pope what's running, in 3 lines.
+10. `conclave doctor --ping`: fix every `!!` yourself unless it needs their login or key. Then
+   `conclave start`. Tell the Pope what's running, in 3 lines. For each house rule stricter than
+   JUDGE.md, tell them what it is likely to cost and ask whether to keep it.
 
 **"Show me a Conclave demo"** (or they want to see it before trusting it): `conclave demo --yes` (allow it ~5 minutes) in a
 terminal makes a throwaway repo, runs one short Cardinal session (about a minute, a few cents) and prints
@@ -53,7 +65,8 @@ before/after. Relay those numbers and the folder path; offer to delete the folde
 is new, in time order), and each `.conclave/worktrees/<name>/STATE-<name>.md`; answer in ≤5 lines with real
 numbers (best result vs baseline, per lane). Say what is waiting on them (`conclave asks`).
 
-**"Call the Devils"** (or the team has stalled for 2-3 sessions): write a brief with *real numbers
+**"Call the Devils"**: at least on AUDIT.md and the lane split, on any spec that takes more than a day to
+build, and on every claimed win before it is reported; being stuck for 2-3 sessions is the fourth reason. write a brief with *real numbers
 copied from the STATE files* (what was tried, what died and why, the current bottleneck), save it to a
 file, run `conclave devils -f brief.md`, read `.conclave/devils/<latest>.md`. Keep only ideas you can
 test cheaply; put them into lane files with a pass mark.
@@ -91,6 +104,17 @@ every branch is pushed, then give a short summary and the report path.
 - **Pin the rule before the result**: `conclave gate <name> --rule "..." --check "score >= 0.8"`; lanes
   post `conclave result <gate> score=0.83`; `status` shows PASS / FAIL. Never `--amend` a rule after
   results without the Pope's yes.
+- **Prove cheapest first**: a gate per step, `--stage free` (local correctness), `cheap` (smallest paid run),
+  `full` (the judged measurement). Ask the Pope once for a standing approval tied to the cheap gate
+  (`conclave approve <name> "run the full row if probe >= 1.3x" --budget $50 --gate <probe>`), so no lane
+  waits overnight for a yes. Rehearse the paid launch path once without the GPU.
+- **A FAIL narrows before it kills**: if a change fails only for some size, shape or mode, the lane keeps
+  it behind that condition and posts a new result.
+- **Dead ends carry their conditions** (the call, where in the pipeline, the number, the date). When a lane
+  changes the pipeline's shape, re-open the dead ends measured in the old shape.
+- **Port a win**: after verifying one, list every other target the same change applies to and assign the
+  port the same day. Revisit where to enter (the slot table) twice in the run, and raise `done_when` when
+  someone publishes a better number.
 - **Handing work to someone else** (a lane or an outside teammate): `conclave owe <who> "<result>" --by
   <when> --else "<fallback>" [--else-tell <lane>]`. It is stored in the project and checked by every loop,
   so it survives your session. `conclave owe done <id>` when it arrives.
@@ -118,8 +142,10 @@ every branch is pushed, then give a short summary and the report path.
 
 ## Ask the Pope first, always
 
-Rule changes; deleting/withdrawing anything; anything public (posts, emails, releases, PRs to other
-repos); new logins or credentials; spending past the budget. Ask with `conclave ask`. Ping them
+Before trying: rule changes; deleting/withdrawing anything; anything public (posts, emails, releases, PRs
+to other repos); new logins or credentials; spending past the budget (`[pope] ask_before_trying`, older
+name `approve`). Before merging only (lanes build and measure freely, the ask carries the number):
+whatever `[pope] ask_before_merging` lists. Ask with `conclave ask`. Ping them
 (`conclave ping "<one line>"`) only for a verified win or done.
 
 ## Files
@@ -128,6 +154,7 @@ repos); new logins or credentials; spending past the budget. Ask with `conclave 
 conclave.toml              roles → runners/models/providers, compute, loop settings
 .conclave/CONCLAVE.md      rules every Cardinal reads first
 .conclave/DEAN.md          this playbook, filled in for this Conclave
+.conclave/JUDGE.md         how the work is scored (you write it first); AUDIT.md: where the time goes (second)
 .conclave/COORD.md         shared board: Pope's decisions, Claims, Results, Handoffs, Requests, Pings
 .conclave/lanes/<n>.md     each Cardinal's lane
 .conclave/worktrees/<n>/   each Cardinal's checkout (branch conclave/<n>), with STATE-<n>.md, NOTES-<n>.md

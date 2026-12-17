@@ -7,15 +7,21 @@ goal = "Fastest correct muse_decode_layer (geometric-mean speedup vs SGLang on t
 done_when = "layer speedup >= 2.3x on the judge, or the challenge closes"
 budget = "1 H100 sandbox for 5 nights; 20 checks + 10 scored runs per problem per UTC day"
 base_branch = "main"
+# The judge's rules: what the challenge itself checks or forbids, with where it says so.
 rules = [
-  "Follow each problem's TASK.md: CUDA-graph capturable, no host syncs, no caching anything derived from inputs.",
-  "Precision never below the reference's. Weights stay at their own precision.",
-  "Never resubmit unchanged code hoping for a lucky run. Log every judge run under Results.",
-  "Only submit when local correctness passes AND a check on the same code beat our best board result.",
+  { rule = "CUDA-graph capturable, no host syncs, no caching anything derived from inputs", source = "each problem's TASK.md" },
+  { rule = "Precision never below the reference's. Weights stay at their own precision.", source = "challenge rules, Correctness" },
+]
+# House rules: ours, stricter than the judge asks. Each has a reason and a time to look at it again.
+house_rules = [
+  { rule = "Never resubmit unchanged code hoping for a lucky run. Log every judge run under Results.", why = "judge runs are scarce and the log is our evidence", review = "never" },
+  { rule = "Only submit when local correctness passes AND a check on the same code beat our best board result.", why = "20 checks a day", review = "day 3" },
 ]
 
 [pope]
 notify = "ntfy:my-conclave-pings"          # phone pings from the sandbox
+# Lanes build and measure these freely; the Pope's yes comes before the Dean merges them, with the number.
+ask_before_merging = ["changed accumulation order or dtype in a kernel", "a new kernel on the shared layer path"]
 
 [dean]
 runner = "claude"

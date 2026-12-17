@@ -14,14 +14,23 @@ from pathlib import Path
 from conclave import runners, spend
 from conclave.config import Config, ConfigError, Member
 from conclave.providers import chat_usage
-from conclave.workspace import board_post, template, utcnow, worktree
+from conclave.workspace import BRIEFS, board_post, template, unfilled, utcnow, worktree
 
 DEFAULT_PERSONA = "a sharp, skeptical senior engineer who has seen this kind of problem before"
 
 
 def context(cfg: Config, max_chars: int = 24000) -> str:
-    """The goal plus every Cardinal's STATE file: the real numbers, not memory."""
-    parts = [f"GOAL: {cfg.goal}\nDONE WHEN: {cfg.done_when}\nBUDGET: {cfg.budget}"]
+    """The goal, the rules split into the judge's and the house's, JUDGE.md and AUDIT.md once written, and every
+    Cardinal's STATE file: the real numbers, not memory."""
+    head = f"GOAL: {cfg.goal}\nDONE WHEN: {cfg.done_when}\nBUDGET: {cfg.budget}"
+    head += "\nRULES OF THE JUDGE OR ORGANISERS:\n" + ("\n".join(f"- {r.text()}" for r in cfg.rules) or "- (none given)")
+    head += ("\nHOUSE RULES (the team's own, not required by the judge):\n"
+             + ("\n".join(f"- {r.text()}" for r in cfg.house_rules) or "- (none)"))
+    parts = [head]
+    for name in BRIEFS:
+        f = cfg.workdir / name
+        if name not in unfilled(cfg):
+            parts.append(f"--- {name}\n" + f.read_text()[:5000])
     for c in cfg.cardinals:
         for base in (worktree(cfg, c), cfg.root):
             f = base / f"STATE-{c.name}.md"

@@ -4,6 +4,10 @@ A gate's rule is stored with its time and author and is never edited: `--amend` 
 old ones stay, so a rule that changed after the numbers came in is visible. A gate with a `check` expression
 (`dev3 >= 0.80 and min_area >= 0`) is judged by Conclave from the numbers a lane posts; a gate with words
 only is judged by a person or the Dean, and that verdict is recorded with their name.
+
+A gate may carry a stage, the rung of the proof ladder it stands for (free: a local correctness check; cheap: the
+smallest paid run; full: the judged measurement), so `status` shows which ideas are stuck between rungs. The stage
+is a label, not part of the rule: it can be set or changed without an amendment.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ _BIN = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, as
 _CMP = {ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge,
         ast.Eq: operator.eq, ast.NotEq: operator.ne}
 _FUNCS = {"min": min, "max": max, "abs": abs}
+STAGES = ("free", "cheap", "full")
 
 
 def evaluate(expr: str, values: dict[str, float]):
@@ -75,9 +80,16 @@ def names_in(expr: str) -> list[str]:
     return names
 
 
-def define(cfg: Config, name: str, rule: str, check: str | None, by: str, amend: bool = False) -> dict:
+def _stage(stage: str | None) -> None:
+    if stage is not None and stage not in STAGES:
+        raise ConfigError(f"a gate's stage is one of {', '.join(STAGES)}, not {stage!r}")
+
+
+def define(cfg: Config, name: str, rule: str, check: str | None, by: str, amend: bool = False,
+           stage: str | None = None) -> dict:
     if check:
         names_in(check)
+    _stage(stage)
 
     def fn(d: dict) -> dict:
         g = d.setdefault("gates", {}).setdefault(name, {"versions": [], "results": []})
@@ -86,6 +98,21 @@ def define(cfg: Config, name: str, rule: str, check: str | None, by: str, amend:
             raise ConfigError(f"gate {name!r} was pinned {v['at']} by {v['by']}: \"{v['rule']}\". A rule is never "
                               "edited; --amend records a new version next to it, for everyone to see.")
         g["versions"].append({"rule": " ".join(rule.split()), "check": check, "at": utcnow(), "by": by})
+        if stage:
+            g["stage"] = stage
+        return g
+    return registry.change(cfg, "gates", fn)
+
+
+def set_stage(cfg: Config, name: str, stage: str) -> dict:
+    """Moves a gate to another rung of the proof ladder. Only the label changes; the rule stays as pinned."""
+    _stage(stage)
+
+    def fn(d: dict) -> dict:
+        g = d.get("gates", {}).get(name)
+        if not g:
+            raise ConfigError(f"no gate {name!r} (have: {', '.join(d.get('gates', {})) or 'none'})")
+        g["stage"] = stage
         return g
     return registry.change(cfg, "gates", fn)
 
@@ -141,7 +168,8 @@ def overview(cfg: Config) -> list[dict]:
     for name, g in registry.read(cfg, "gates").get("gates", {}).items():
         v, last = g["versions"][-1], (g["results"][-1] if g["results"] else None)
         state = "no result yet" if not last else last["verdict"].upper() if last["verdict"] else "awaiting judgement"
-        out.append({"name": name, "rule": v["rule"], "check": v["check"], "pinned": g["versions"][0]["at"],
+        out.append({"name": name, "rule": v["rule"], "check": v["check"], "stage": g.get("stage"),
+                    "pinned": g["versions"][0]["at"],
                     "pinned_by": g["versions"][0]["by"], "amended": len(g["versions"]) - 1,
                     "last_amended": v["at"] if len(g["versions"]) > 1 else None,
                     "amended_by": v["by"] if len(g["versions"]) > 1 else None,
@@ -158,7 +186,11 @@ def slots(cfg: Config) -> dict:
 
 def slot_set(cfg: Config, name: str, by: str, *, owner: str | None = None, branch: str | None = None,
              status: str | None = None, note: str | None = None, free: bool = False, claim: bool = False,
-             force: bool = False) -> dict:
+             force: bool = False, entrants: int | None = None, best: str | None = None) -> dict:
+    """`entrants` and `best` describe the place itself (how many have entered it, the best published result), so
+    the Dean can see where a result of ours would rank; they are kept when the slot changes hands."""
+    if entrants is not None and entrants < 0:
+        raise ConfigError("--entrants is a count, 0 or more")
     def fn(d: dict) -> dict:
         s = d.setdefault("slots", {}).get(name)
         new_owner = by if claim else owner
@@ -168,12 +200,12 @@ def slot_set(cfg: Config, name: str, by: str, *, owner: str | None = None, branc
                               "Pick another slot, or ask the Dean; --force is for whoever decides who gets it.")
         s = d["slots"].setdefault(name, {"owner": None, "branch": None, "status": None, "note": None, "history": []})
         if s.get("at"):
-            s["history"].append({k: s.get(k) for k in ("owner", "branch", "status", "note", "at", "by")})
+            s["history"].append({k: s.get(k) for k in ("owner", "branch", "status", "note", "entrants", "best", "at", "by")})
         if free:
             s.update(owner=None, branch=None, status="free")
         if new_owner:
             s["owner"] = new_owner
-        for k, v in (("branch", branch), ("status", status), ("note", note)):
+        for k, v in (("branch", branch), ("status", status), ("note", note), ("entrants", entrants), ("best", best)):
             if v is not None:
                 s[k] = v
         s.update(at=utcnow(), by=by)

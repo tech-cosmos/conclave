@@ -1096,5 +1096,102 @@ class OperatorSeatTests(unittest.TestCase):
         self.assertEqual(loop.read_state(cfg, "solo")["sessions"], 4)
 
 
+class PlaybookTests(unittest.TestCase):
+    """Round 4 of the field feedback (the Halo post-mortem): read the judge, audit before splitting, price the
+    house rules, approve what is merged rather than what is tried, a proof ladder, slots that say who else entered."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.root = make_repo(self.tmp, BASE.replace('done_when = "fast"', textwrap.dedent("""\
+            done_when = "fast"
+            rules = ["plain words", { rule = "loss within 1% of the reference", source = "judge/score.py:88" }]
+            house_rules = [{ rule = "bit-identical outputs only", why = "upstream-mergeable", review = "day 3" }]
+            """)) + textwrap.dedent("""
+            [pope]
+            notify = "none"
+            ask_before_trying = ["deleting anything"]
+            ask_before_merging = ["changed numerics"]
+        """))
+        self.cfg = config.load(self.root)
+        scaffold(self.cfg)
+
+    def test_rules_of_the_judge_and_house_rules_are_kept_apart(self):
+        self.assertEqual([r.text() for r in self.cfg.rules],
+                         ["plain words", "loss within 1% of the reference (source: judge/score.py:88)"])
+        self.assertEqual(self.cfg.house_rules[0].text(), "bit-identical outputs only (why: upstream-mergeable; review: day 3)")
+        self.assertEqual((self.cfg.pope.approve, self.cfg.pope.ask_before_merging), (["deleting anything"], ["changed numerics"]))
+        text = (self.cfg.workdir / "CONCLAVE.md").read_text()
+        judge, house = text.index("**The judge's rules**"), text.index("**House rules**")
+        self.assertLess(judge, text.index("judge/score.py:88"))
+        self.assertLess(text.index("judge/score.py:88"), house)
+        self.assertLess(house, text.index("bit-identical outputs only"))
+        self.assertIn("- changed numerics", text)
+        self.assertIn("- changed numerics", (self.cfg.workdir / "DEAN.md").read_text())
+        from conclave import devils, loop
+        self.assertIn("HOUSE RULES (the team's own, not required by the judge):\n- bit-identical", devils.context(self.cfg))
+        rules = loop._rules_text(self.cfg)  # a running team sees them even if its CONCLAVE.md is older
+        self.assertIn("bit-identical outputs only", rules)
+        self.assertIn("only before they are merged", rules)
+        self.assertIn("A FAIL against a gate narrows the change", loop.SESSION_PROMPT)
+        for bad in ('ask_before_trying = ["x"]\napprove = ["y"]', ):
+            (self.root / "conclave.toml").write_text((self.root / "conclave.toml").read_text() + bad + "\n")
+            with self.assertRaises(config.ConfigError):
+                config.load(self.root)
+
+    def test_a_house_rule_must_be_a_string_or_a_rule_table(self):
+        toml = (self.root / "conclave.toml").read_text()
+        (self.root / "conclave.toml").write_text(toml.replace('review = "day 3"', 'source = "x"'))
+        with self.assertRaises(config.ConfigError):
+            config.load(self.root)
+
+    def test_judge_and_audit_are_scaffolded_and_status_warns_while_they_are_empty(self):
+        from conclave.workspace import BRIEF_PLACEHOLDER, unfilled
+        self.assertEqual(unfilled(self.cfg), ["JUDGE.md", "AUDIT.md"])
+        st = json.loads(cli(self.root, "status", "--json").stdout)
+        self.assertEqual((st["briefs_unfilled"], st["setup_warnings"]), (["JUDGE.md", "AUDIT.md"], []))  # no lane runs
+        run = self.cfg.workdir / "run" / "alpha.pid"
+        run.write_text(str(os.getpid()))  # a live loop, as far as status can tell
+        out = cli(self.root, "status", "--health").stdout
+        self.assertIn("JUDGE.md is still empty and 1 lane(s) are running", out)
+        j = self.cfg.workdir / "JUDGE.md"
+        j.write_text(j.read_text().replace(BRIEF_PLACEHOLDER, ""))
+        self.assertEqual(unfilled(self.cfg), ["AUDIT.md"])
+        self.assertNotIn("JUDGE.md is still empty", cli(self.root, "status", "--health").stdout)
+        scaffold(self.cfg)  # never overwrites what the Dean wrote
+        self.assertEqual(unfilled(self.cfg), ["AUDIT.md"])
+
+    def test_a_gate_carries_its_stage_without_amending_the_rule(self):
+        r = cli(self.root, "gate", "probe", "--rule", "probe at least 1.3x", "--check", "speedup >= 1.3",
+                "--stage", "cheap", "--as", "dean")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("[stage cheap]", r.stdout)
+        self.assertIn("probe [cheap]:", cli(self.root, "status").stdout)
+        self.assertEqual(cli(self.root, "gate", "probe", "--stage", "full", "--as", "dean").returncode, 0)
+        g = json.loads(cli(self.root, "status", "--json").stdout)["gates"][0]
+        self.assertEqual((g["stage"], g["amended"]), ("full", 0))
+        self.assertEqual(cli(self.root, "gate", "probe", "--stage", "huge").returncode, 2)
+        self.assertEqual(cli(self.root, "gate", "nope", "--stage", "free").returncode, 2)
+
+    def test_a_slot_says_who_else_entered_and_keeps_it_when_it_changes_hands(self):
+        r = cli(self.root, "slot", "cpu-rows", "--entrants", "3", "--best", "37x", "--as", "dean")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("3 entrant(s) · best published 37x", r.stdout)
+        cli(self.root, "slot", "cpu-rows", "--claim", lane="alpha")
+        s = json.loads(cli(self.root, "status", "--json").stdout)["slots"]["cpu-rows"]
+        self.assertEqual((s["owner"], s["entrants"], s["best"]), ("alpha", 3, "37x"))
+        self.assertEqual(cli(self.root, "slot", "cpu-rows", "--entrants", "-1", "--as", "dean").returncode, 2)
+
+    def test_init_asks_for_house_rules_apart_from_the_judges(self):
+        root = self.tmp / "fresh"
+        root.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
+        r = cli(root, "init", "--yes", "--goal", "g", "--rule", "tokens must match", "--house-rule", "no new core paths")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        cfg = config.load(root)
+        self.assertIn("tokens must match", [x.rule for x in cfg.rules])
+        self.assertEqual([x.rule for x in cfg.house_rules], ["no new core paths"])
+        self.assertTrue((cfg.workdir / "JUDGE.md").exists() and (cfg.workdir / "AUDIT.md").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

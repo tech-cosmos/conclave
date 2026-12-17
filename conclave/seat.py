@@ -383,6 +383,9 @@ def state_sections(cfg: Config) -> list[tuple[str, list[str]]]:
         limits.append(f"- An idle sandbox is deleted after {cfg.limits.idle_timeout_min} min")
     if cfg.pope.approve:
         limits.append("- Ask the human first: " + "; ".join(cfg.pope.approve))
+    if cfg.pope.ask_before_merging:
+        limits.append("- Built freely, but the human's yes before it is merged: " + "; ".join(cfg.pope.ask_before_merging))
+    limits += [f"- House rule (the Pope's own, not the judge's): {r.text()}" for r in cfg.house_rules]
 
     apps = approvals(cfg)
     standing = [f"- {approval_text(a)}" for a in apps if a["state"] == "live"]
